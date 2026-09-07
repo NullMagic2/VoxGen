@@ -357,6 +357,12 @@ impl AudioVaeEngine {
                 let bi=rj+2; let p=format!("audio_vae.decoder.model.{mi}.block.{bi}.block");
                 record_residual(gpu,cmd,sc,s,cur,&p,channels,len,dilation,channels)?;
             }
+            // Bound each queue submission to one decoder stage. A full-sequence
+            // decode packs hundreds of dispatches over multi-million-sample
+            // buffers behind a single fence; on amdgpu that trips gfx-ring hang
+            // detection (ring timeout, logical device lost) for long generations.
+            // Same dispatches, same buffers, smaller fence windows: bit-identical.
+            flush_decode_stage(gpu,cmd)?;
         }
         let alpha=s.tensor("audio_vae.decoder.model.8.alpha")?;
         record_snake(gpu,cmd,sc,cur,alpha,channels,len)?; let src=cur.other();
@@ -379,6 +385,11 @@ fn conv_pipe(sc:&Scratch,src:Buf)->&ComputePipeline{match src{Buf::A=>&sc.conv_a
 fn convt_pipe(sc:&Scratch,src:Buf)->&ComputePipeline{match src{Buf::A=>&sc.convt_ab,Buf::B=>&sc.convt_ba}}
 fn snake_pipe(sc:&Scratch,src:Buf)->&ComputePipeline{match src{Buf::A=>&sc.snake_ab,Buf::B=>&sc.snake_ba}}
 
+/// Submit the in-progress decode work and open a fresh command buffer, so no
+/// single queue submission spans more than one decoder stage. The leading
+/// compute barrier is queue-scoped: it orders the prior submission's shader
+/// writes before the new submission's reads on the same queue.
+fn flush_decode_stage(g:&VulkanContext,cmd:vk::CommandBuffer)->Result<()>{g.submit_and_wait(cmd)?;g.begin_one_time(cmd)?;g.compute_barrier(cmd);Ok(())}
 fn record_conv(g:&VulkanContext,cmd:vk::CommandBuffer,sc:&Scratch,s:&GgufSummary,src:Buf,base:&str,in_c:u32,out_c:u32,in_len:u32,out_len:u32,kernel:u32,stride:u32,dilation:u32,groups:u32,left_pad:u32)->Result<()> {
     let w=s.tensor(base)?; let b=s.tensor(&format!("{base}.bias"))?; let p=conv_pipe(sc,src);
     let span=g.gpu_profile_begin(cmd,"audiovae.conv1d");

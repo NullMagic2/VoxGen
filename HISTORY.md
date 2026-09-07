@@ -2,6 +2,15 @@
 
 This file consolidates the historical validation and research notes that previously lived as many separate Markdown files in the repository root. It is intentionally a concise engineering history rather than a second README.
 
+## v0.7.68 — bound AudioVAE decode submissions
+
+Long non-streaming generations (observed at 400 forced acoustic steps on NAVI21/RADV) wedged the gfx ring: the full-sequence AudioVAE decode packed hundreds of dispatches over multi-million-sample buffers behind a single queue-submission fence, tripping amdgpu hang detection (`ring gfx_0.0.0 timeout`, logical device lost, engine permanently dead while `/health` stayed green). Streaming was unaffected because its rolling 6-patch decodes stay small.
+
+- `decode_latents` now submits at each decoder-stage boundary and continues in a fresh command buffer behind a queue-scoped compute barrier. Same dispatches, same buffers, smaller fence windows.
+- Output is bit-identical: old vs new decode of a fixed 100-patch latent fixture produces byte-equal PCM, and repeated 400-step runs are bit-exact.
+- After the fix, the previously crashing 400-step workload completes with zero kernel ring timeouts.
+- Encoder (WAV conditioning) still decodes in one submission; reference clips are short in practice, but very long conditioning WAVs are the same hazard class.
+
 ## v0.7.67 — latency simplification
 
 A source review found several avoidable operations on the time-to-first-audio path. This release removes them instead of preserving compatibility layers.
