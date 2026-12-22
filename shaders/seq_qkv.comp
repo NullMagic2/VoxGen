@@ -11,18 +11,34 @@ layout(push_constant) uniform Push {
     uint q_weight_offset; uint k_weight_offset; uint v_weight_offset;
     uint q_rows; uint kv_rows; uint cols; uint tokens;
     uint input_stride; uint q_stride; uint kv_stride; uint input_base;
+    uint q_dtype; uint k_dtype; uint v_dtype;
 } pc;
+const uint TILE_T = 22u;
 shared float partial[256];
+uint load_u8(uint o){uint v=model.w[o>>2u];return(v>>((o&3u)*8u))&255u;}
 float f16_at(uint o){uint v=model.w[o>>2u];uint b=(v>>((o&2u)*8u))&65535u;return unpackHalf2x16(b).x;}
+float weight_at(uint off,uint dt,uint row,uint col){
+    if(dt==1u)return f16_at(off+(row*pc.cols+col)*2u);
+    uint blocks=pc.cols/32u;uint base=off+(row*blocks+col/32u)*34u;
+    int q=int(load_u8(base+2u+(col&31u)));if(q>=128)q-=256;return f16_at(base)*float(q);
+}
 void main(){
-    uint lane=gl_LocalInvocationID.x, combined=gl_WorkGroupID.x, tok=gl_WorkGroupID.y;
-    uint total=pc.q_rows+2u*pc.kv_rows;if(combined>=total||tok>=pc.tokens)return;
-    uint off,row,target;
-    if(combined<pc.q_rows){off=pc.q_weight_offset;row=combined;target=0u;}
-    else if(combined<pc.q_rows+pc.kv_rows){off=pc.k_weight_offset;row=combined-pc.q_rows;target=1u;}
-    else{off=pc.v_weight_offset;row=combined-pc.q_rows-pc.kv_rows;target=2u;}
-    uint ib=pc.input_base+tok*pc.input_stride;float s=0.0;uint rb=off+row*pc.cols*2u;
-    for(uint c=lane;c<pc.cols;c+=256u)s+=f16_at(rb+c*2u)*input_buf.x[ib+c];
-    partial[lane]=s;barrier();for(uint st=128u;st>0u;st>>=1u){if(lane<st)partial[lane]+=partial[lane+st];barrier();}
-    if(lane==0u){if(target==0u)q_buf.y[tok*pc.q_stride+row]=partial[0];else if(target==1u)k_buf.y[tok*pc.kv_stride+row]=partial[0];else v_buf.y[tok*pc.kv_stride+row]=partial[0];}
+    uint lane=gl_LocalInvocationID.x, combined=gl_WorkGroupID.x, t0=gl_WorkGroupID.y*TILE_T;
+    uint total=pc.q_rows+2u*pc.kv_rows;if(combined>=total||t0>=pc.tokens)return;
+    uint nt=min(TILE_T,pc.tokens-t0);
+    uint off,dt,row,target;
+    if(combined<pc.q_rows){off=pc.q_weight_offset;dt=pc.q_dtype;row=combined;target=0u;}
+    else if(combined<pc.q_rows+pc.kv_rows){off=pc.k_weight_offset;dt=pc.k_dtype;row=combined-pc.q_rows;target=1u;}
+    else{off=pc.v_weight_offset;dt=pc.v_dtype;row=combined-pc.q_rows-pc.kv_rows;target=2u;}
+    float s[TILE_T]; for(uint t=0u;t<TILE_T;t++)s[t]=0.0;
+    for(uint c=lane;c<pc.cols;c+=256u){
+        float w=weight_at(off,dt,row,c);
+        for(uint t=0u;t<nt;t++)s[t]+=w*input_buf.x[pc.input_base+(t0+t)*pc.input_stride+c];
+    }
+    for(uint t=0u;t<nt;t++){
+        partial[lane]=s[t];barrier();
+        for(uint st=128u;st>0u;st>>=1u){if(lane<st)partial[lane]+=partial[lane+st];barrier();}
+        if(lane==0u){uint tok=t0+t;if(target==0u)q_buf.y[tok*pc.q_stride+row]=partial[0];else if(target==1u)k_buf.y[tok*pc.kv_stride+row]=partial[0];else v_buf.y[tok*pc.kv_stride+row]=partial[0];}
+        barrier();
+    }
 }

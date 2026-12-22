@@ -186,20 +186,16 @@ impl AcousticConfig {
     }
 }
 
-fn require_matrix(t: &TensorInfo, cols: u32, rows: u32, require_f16: bool) -> Result<()> {
+fn require_matrix(t: &TensorInfo, cols: u32, rows: u32, _require_f16: bool) -> Result<()> {
     let expected = [cols as u64, rows as u64];
     if t.dims != expected {
         bail!("tensor {} has dimensions {:?}, expected {:?}", t.name, t.dims, expected);
     }
-    if require_f16 && t.ggml_type != GgmlType::F16 {
-        bail!(
-            "tensor {} is {}, expected F16 from VoxCPM2-Acoustic-F16.gguf; acoustic CPU fallback/implicit conversion is disabled",
-            t.name,
-            t.ggml_type.name()
-        );
-    }
-    if !matches!(t.ggml_type, GgmlType::F16 | GgmlType::F32) {
+    if !matches!(t.ggml_type, GgmlType::F16 | GgmlType::Q8_0 | GgmlType::F32) {
         bail!("tensor {} uses unsupported acoustic type {}", t.name, t.ggml_type.name());
+    }
+    if t.ggml_type == GgmlType::Q8_0 && cols % 32 != 0 {
+        bail!("Q8_0 acoustic matrix {} has cols {cols}, not divisible by 32", t.name);
     }
     Ok(())
 }
@@ -435,25 +431,58 @@ impl ResidualFsqEngine {
         base: &BaseLmConfig,
         max_context: u32,
     ) -> Result<Self> {
+        let (engine, _) = Self::new_with_options(gpu, acoustic, base, max_context, false)?;
+        Ok(engine)
+    }
+
+    pub fn new_with_options(
+        gpu: &VulkanContext,
+        acoustic: &GgufSummary,
+        base: &BaseLmConfig,
+        max_context: u32,
+        skip_vae_encoder: bool,
+    ) -> Result<(Self, GgufSummary)> {
         acoustic.validate_acoustic_f16()?;
         let config = AcousticConfig::from_gguf(acoustic, base, max_context)?;
-        let data_bytes = acoustic.data_bytes()?;
-        if data_bytes > gpu.info.max_storage_buffer_range {
-            bail!(
-                "Acoustic GGUF data region is {:.2} GiB, larger than maxStorageBufferRange {:.2} GiB. VoxGen refuses CPU fallback or implicit segmentation.",
-                data_bytes as f64 / 1073741824.0,
-                gpu.info.max_storage_buffer_range as f64 / 1073741824.0
-            );
-        }
-        if data_bytes > u32::MAX as u64 {
-            bail!("Acoustic GGUF data region exceeds 4 GiB; iteration-3 shaders use 32-bit byte offsets");
-        }
         let file = File::open(&acoustic.path)
             .with_context(|| format!("open acoustic GGUF {}", acoustic.path.display()))?;
         let mmap = unsafe { Mmap::map(&file) }
             .with_context(|| format!("mmap acoustic GGUF {}", acoustic.path.display()))?;
-        let start = usize::try_from(acoustic.data_offset).context("acoustic GGUF data offset exceeds usize")?;
-        let model_data = gpu.upload_device_local(&mmap[start..])?;
+        let (packed_summary, model_data) = if skip_vae_encoder {
+            let (packed, ranges, total_bytes) =
+                acoustic.pack_gpu_layout(|t| !t.name.starts_with("audio_vae.encoder."))?;
+            if total_bytes > gpu.info.max_storage_buffer_range {
+                bail!(
+                    "Acoustic packed GPU buffer is {:.2} GiB, larger than maxStorageBufferRange {:.2} GiB.",
+                    total_bytes as f64 / 1073741824.0,
+                    gpu.info.max_storage_buffer_range as f64 / 1073741824.0
+                );
+            }
+            if total_bytes > u32::MAX as u64 {
+                bail!("Acoustic packed GPU buffer exceeds 4 GiB; shaders use 32-bit byte offsets");
+            }
+            let slices: Vec<(&[u8], u64)> = ranges
+                .iter()
+                .map(|&(start, len, dst)| (&mmap[start..start + len], dst))
+                .collect();
+            let buf = gpu.upload_device_local_slices(total_bytes, &slices)?;
+            (packed, buf)
+        } else {
+            let data_bytes = acoustic.data_bytes()?;
+            if data_bytes > gpu.info.max_storage_buffer_range {
+                bail!(
+                    "Acoustic GGUF data region is {:.2} GiB, larger than maxStorageBufferRange {:.2} GiB. VoxGen refuses CPU fallback or implicit segmentation.",
+                    data_bytes as f64 / 1073741824.0,
+                    gpu.info.max_storage_buffer_range as f64 / 1073741824.0
+                );
+            }
+            if data_bytes > u32::MAX as u64 {
+                bail!("Acoustic GGUF data region exceeds 4 GiB; iteration-3 shaders use 32-bit byte offsets");
+            }
+            let start = usize::try_from(acoustic.data_offset).context("acoustic GGUF data offset exceeds usize")?;
+            let buf = gpu.upload_device_local(&mmap[start..])?;
+            (acoustic.clone(), buf)
+        };
 
         let storage = vk::BufferUsageFlags::STORAGE_BUFFER
             | vk::BufferUsageFlags::TRANSFER_SRC
@@ -535,7 +564,7 @@ impl ResidualFsqEngine {
         stop_linear2.bind_buffers(&[&model_data, &stop_hidden, &stop_logits]);
         let command_buffer = gpu.allocate_primary_command_buffer()?;
 
-        Ok(Self {
+        let engine = Self {
             config,
             model_data,
             base_input,
@@ -579,7 +608,8 @@ impl ResidualFsqEngine {
             },
             command_buffer,
             position: 0,
-        })
+        };
+        Ok((engine, packed_summary))
     }
 
     pub fn position(&self) -> u32 { self.position }
@@ -587,6 +617,29 @@ impl ResidualFsqEngine {
     pub fn model_data_buffer(&self) -> &GpuBuffer { &self.model_data }
     pub fn current_lm_buffer(&self) -> &GpuBuffer { &self.current_lm }
     pub fn reset(&mut self) { self.position = 0; }
+
+    pub fn rewind(&mut self, position: u32) -> Result<()> {
+        if position > self.config.active_context_length {
+            bail!("ResidualLM rewind position {position} exceeds --max-context {}", self.config.active_context_length);
+        }
+        self.position = position;
+        Ok(())
+    }
+
+    pub fn snapshot_kv_prefix(&self, gpu: &VulkanContext, prefix_len: u32) -> Result<(Vec<u8>, Vec<u8>)> {
+        let row_bytes = self.config.kv_dim as u64 * 2;
+        let k = gpu.read_kv_prefix(&self.kv_k, self.config.residual_block_count, self.config.active_context_length, prefix_len, row_bytes)?;
+        let v = gpu.read_kv_prefix(&self.kv_v, self.config.residual_block_count, self.config.active_context_length, prefix_len, row_bytes)?;
+        Ok((k, v))
+    }
+
+    pub fn restore_kv_prefix(&mut self, gpu: &VulkanContext, prefix_len: u32, k: &[u8], v: &[u8]) -> Result<()> {
+        let row_bytes = self.config.kv_dim as u64 * 2;
+        gpu.write_kv_prefix(&self.kv_k, self.config.residual_block_count, self.config.active_context_length, prefix_len, row_bytes, k)?;
+        gpu.write_kv_prefix(&self.kv_v, self.config.residual_block_count, self.config.active_context_length, prefix_len, row_bytes, v)?;
+        self.position = prefix_len;
+        Ok(())
+    }
 
     pub fn allocated_bytes(&self) -> u64 {
         self.model_data.size
@@ -815,6 +868,44 @@ impl ResidualFsqEngine {
             // BaseLM output was produced earlier in the same command buffer.
             gpu.compute_barrier(cmd);
             self.record_current_lm_copy(gpu, base_hidden_gpu);
+            gpu.compute_barrier(cmd);
+            self.record_fusion(gpu, acoustic)?;
+            gpu.compute_barrier(cmd);
+            self.record_residual_lm(gpu, acoustic, position)?;
+            Ok(())
+        })();
+        self.command_buffer = old_cmd;
+        recorded?;
+        self.position += 1;
+        Ok(position)
+    }
+
+    /// Record one audio-patch ResidualLM/FSQ step into an already-begun command buffer.
+    /// Paired with LocEnc and BaseLM in one Vulkan submission per audio patch.
+    pub(crate) fn record_step_from_gpu_base_and_embedding_in(
+        &mut self,
+        gpu: &VulkanContext,
+        acoustic: &GgufSummary,
+        base_hidden_gpu: &GpuBuffer,
+        current_embedding_gpu: &GpuBuffer,
+        cmd: vk::CommandBuffer,
+    ) -> Result<u32> {
+        let bytes = self.config.embedding_length as u64 * 4;
+        if base_hidden_gpu.size < bytes || current_embedding_gpu.size < bytes {
+            bail!("GPU BaseLM/current-embedding buffer is too small for ResidualLM input");
+        }
+        if self.position >= self.config.active_context_length {
+            bail!("ResidualLM KV cache is full at {} positions", self.config.active_context_length);
+        }
+        self.pipelines.fsq_in.bind_buffers(&[&self.model_data, base_hidden_gpu, &self.fsq_latent]);
+        self.pipelines.fusion.bind_buffers(&[&self.model_data, &self.fsq_output, current_embedding_gpu, &self.hidden, &self.fusion_snapshot]);
+        let position = self.position;
+        let old_cmd = self.command_buffer;
+        self.command_buffer = cmd;
+        let recorded = (|| -> Result<()> {
+            gpu.compute_barrier(cmd);
+            self.record_fsq(gpu, acoustic)?;
+            self.record_current_lm_copy(gpu, &self.fsq_output);
             gpu.compute_barrier(cmd);
             self.record_fusion(gpu, acoustic)?;
             gpu.compute_barrier(cmd);
@@ -1060,8 +1151,11 @@ impl ResidualFsqEngine {
         {
             bail!("ResidualLM QKV projection shape mismatch");
         }
-        if q_weight.ggml_type != GgmlType::F16 || k_weight.ggml_type != GgmlType::F16 || v_weight.ggml_type != GgmlType::F16 {
-            bail!("ResidualLM QKV weights must be F16");
+        if !matches!(q_weight.ggml_type, GgmlType::F16 | GgmlType::Q8_0)
+            || !matches!(k_weight.ggml_type, GgmlType::F16 | GgmlType::Q8_0)
+            || !matches!(v_weight.ggml_type, GgmlType::F16 | GgmlType::Q8_0)
+        {
+            bail!("ResidualLM QKV weights must be F16 or Q8_0");
         }
         let total_rows = self.config.embedding_length + 2 * self.config.kv_dim;
         let max_x = gpu.info.max_compute_work_group_count_x.max(1);
@@ -1077,9 +1171,9 @@ impl ResidualFsqEngine {
                 q_rows: self.config.embedding_length,
                 kv_rows: self.config.kv_dim,
                 cols,
-                q_dtype: 1,
-                k_dtype: 1,
-                v_dtype: 1,
+                q_dtype: scalar_dtype_code(q_weight.ggml_type)?,
+                k_dtype: scalar_dtype_code(k_weight.ggml_type)?,
+                v_dtype: scalar_dtype_code(v_weight.ggml_type)?,
                 row_base,
             });
             unsafe { gpu.device.cmd_dispatch(self.command_buffer, groups, 1, 1) };
@@ -1100,8 +1194,8 @@ impl ResidualFsqEngine {
         if weight.dims != [cols as u64, rows as u64] {
             bail!("matvec shape mismatch for {}", weight.name);
         }
-        if weight.ggml_type != GgmlType::F16 {
-            bail!("ResidualLM matrix {} must be F16, got {}", weight.name, weight.ggml_type.name());
+        if !matches!(weight.ggml_type, GgmlType::F16 | GgmlType::Q8_0) {
+            bail!("ResidualLM matrix {} must be F16 or Q8_0, got {}", weight.name, weight.ggml_type.name());
         }
         let span = gpu.gpu_profile_begin(self.command_buffer, "residual.matvec");
         let max_x = gpu.info.max_compute_work_group_count_x.max(1);
@@ -1115,7 +1209,7 @@ impl ResidualFsqEngine {
                     weight_offset: tensor_offset_u32(weight)?,
                     rows,
                     cols,
-                    dtype: 1,
+                    dtype: scalar_dtype_code(weight.ggml_type)?,
                     row_base,
                     alpha: 1.0,
                 },
@@ -1171,8 +1265,14 @@ impl ResidualFsqEngine {
         if gate_weight.dims != [cols as u64, rows as u64] || up_weight.dims != [cols as u64, rows as u64] {
             bail!("ResidualLM SwiGLU projection shape mismatch");
         }
-        if gate_weight.ggml_type != GgmlType::F16 || up_weight.ggml_type != GgmlType::F16 {
-            bail!("ResidualLM SwiGLU matrices must be F16");
+        if !matches!(gate_weight.ggml_type, GgmlType::F16 | GgmlType::Q8_0)
+            || gate_weight.ggml_type != up_weight.ggml_type
+        {
+            bail!(
+                "ResidualLM SwiGLU matrices must share F16 or Q8_0 dtype, got {} vs {}",
+                gate_weight.ggml_type.name(),
+                up_weight.ggml_type.name()
+            );
         }
         let span = gpu.gpu_profile_begin(self.command_buffer, "residual.swiglu");
         let max_x = gpu.info.max_compute_work_group_count_x.max(1);
@@ -1185,7 +1285,7 @@ impl ResidualFsqEngine {
                 up_weight_offset: tensor_offset_u32(up_weight)?,
                 rows,
                 cols,
-                dtype: 1,
+                dtype: scalar_dtype_code(gate_weight.ggml_type)?,
                 row_base,
             });
             unsafe { gpu.device.cmd_dispatch(self.command_buffer, groups, 1, 1) };

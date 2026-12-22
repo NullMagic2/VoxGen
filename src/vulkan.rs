@@ -467,7 +467,16 @@ impl VulkanContext {
 
 
     pub fn select_spirv<'a>(&self, normal: &'a [u8], xtx7900: &'a [u8]) -> &'a [u8] {
-        match self.mode { ExecutionMode::Normal => normal, ExecutionMode::Xtx7900 => xtx7900 }
+        // Subgroup-reduced 4-wide vectorized kernels work identically on any Wave32/Wave64
+        // GPU that advertises subgroup arithmetic (including RDNA3 integrated GPUs like
+        // Radeon 780M), giving a major bandwidth speedup without changing accuracy.
+        if self.mode == ExecutionMode::Xtx7900
+            || (self.info.subgroup_arithmetic && self.info.subgroup_size >= 32)
+        {
+            xtx7900
+        } else {
+            normal
+        }
     }
 
     fn memory_type_index(
@@ -802,53 +811,195 @@ impl VulkanContext {
     }
 
     pub fn upload_device_local(&self, bytes: &[u8]) -> Result<GpuBuffer> {
+        self.upload_device_local_slices(bytes.len() as u64, &[(bytes, 0)])
+    }
+
+    /// Allocate a compact `DEVICE_LOCAL` buffer of `total_bytes` and upload arbitrary
+    /// `(host_slice, dst_offset)` tensor ranges into it without materializing a full
+    /// temporary host copy.
+    pub fn upload_device_local_slices(&self, total_bytes: u64, slices: &[(&[u8], u64)]) -> Result<GpuBuffer> {
         let device_buf = self.create_buffer(
-            bytes.len() as u64,
+            total_bytes.max(4),
             vk::BufferUsageFlags::STORAGE_BUFFER
                 | vk::BufferUsageFlags::TRANSFER_DST
                 | vk::BufferUsageFlags::TRANSFER_SRC,
             vk::MemoryPropertyFlags::DEVICE_LOCAL,
         )?;
-        if bytes.is_empty() {
+        if total_bytes == 0 || slices.is_empty() {
             return Ok(device_buf);
         }
 
-        let staging_size = (256usize * 1024 * 1024).min(bytes.len()).max(4);
+        let staging_size = (64usize * 1024 * 1024).min(total_bytes as usize).max(4);
         let staging = self.create_buffer(
             staging_size as u64,
             vk::BufferUsageFlags::TRANSFER_SRC,
             vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
         )?;
         let cmd = self.allocate_primary_command_buffer()?;
-        let mut offset = 0usize;
-        while offset < bytes.len() {
-            let n = staging_size.min(bytes.len() - offset);
-            unsafe {
-                let ptr = self
-                    .device
-                    .map_memory(staging.memory, 0, n as u64, vk::MemoryMapFlags::empty())
-                    .context("map staging memory")? as *mut u8;
-                std::ptr::copy_nonoverlapping(bytes[offset..offset + n].as_ptr(), ptr, n);
-                self.device.unmap_memory(staging.memory);
+        let mut cur_bytes = 0usize;
+        let mut copies: Vec<vk::BufferCopy> = Vec::new();
+        let mut mapped = unsafe {
+            self.device
+                .map_memory(staging.memory, 0, staging_size as u64, vk::MemoryMapFlags::empty())
+                .context("map staging memory")? as *mut u8
+        };
+
+        let flush = |copies: &mut Vec<vk::BufferCopy>, cur_bytes: &mut usize, mapped: &mut *mut u8| -> Result<()> {
+            if copies.is_empty() {
+                return Ok(());
             }
+            unsafe { self.device.unmap_memory(staging.memory); }
             self.begin_one_time(cmd)?;
-            let copy = [vk::BufferCopy {
-                src_offset: 0,
-                dst_offset: offset as u64,
-                size: n as u64,
-            }];
             unsafe {
-                self.device
-                    .cmd_copy_buffer(cmd, staging.buffer, device_buf.buffer, &copy);
+                self.device.cmd_copy_buffer(cmd, staging.buffer, device_buf.buffer, copies);
             }
             self.transfer_to_compute_barrier(cmd);
             self.submit_and_wait(cmd)?;
-            offset += n;
+            copies.clear();
+            *cur_bytes = 0;
+            *mapped = unsafe {
+                self.device
+                    .map_memory(staging.memory, 0, staging_size as u64, vk::MemoryMapFlags::empty())
+                    .context("remap staging memory")? as *mut u8
+            };
+            Ok(())
+        };
+
+        for &(bytes, dst_base) in slices {
+            let mut off = 0usize;
+            while off < bytes.len() {
+                if cur_bytes == staging_size {
+                    flush(&mut copies, &mut cur_bytes, &mut mapped)?;
+                }
+                let avail = staging_size - cur_bytes;
+                let n = avail.min(bytes.len() - off);
+                unsafe {
+                    std::ptr::copy_nonoverlapping(bytes[off..off + n].as_ptr(), mapped.add(cur_bytes), n);
+                }
+                copies.push(vk::BufferCopy {
+                    src_offset: cur_bytes as u64,
+                    dst_offset: dst_base + off as u64,
+                    size: n as u64,
+                });
+                cur_bytes += n;
+                off += n;
+            }
+        }
+        unsafe { self.device.unmap_memory(staging.memory); }
+        if !copies.is_empty() {
+            self.begin_one_time(cmd)?;
+            unsafe {
+                self.device.cmd_copy_buffer(cmd, staging.buffer, device_buf.buffer, &copies);
+            }
+            self.transfer_to_compute_barrier(cmd);
+            self.submit_and_wait(cmd)?;
         }
         unsafe {
             self.device.free_command_buffers(self.command_pool, &[cmd]);
         }
         Ok(device_buf)
+    }
+
+    /// Snapshot `[layer][0..prefix_len]` from a packed KV-cache buffer (`[layer][context][row_bytes]`)
+    /// in a single GPU transfer.
+    pub fn read_kv_prefix(
+        &self,
+        src: &GpuBuffer,
+        layers: u32,
+        context: u32,
+        prefix_len: u32,
+        row_bytes: u64,
+    ) -> Result<Vec<u8>> {
+        let per_layer = prefix_len as u64 * row_bytes;
+        let total = layers as u64 * per_layer;
+        if total == 0 {
+            return Ok(Vec::new());
+        }
+        let staging = self.create_buffer(
+            total,
+            vk::BufferUsageFlags::TRANSFER_DST,
+            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+        )?;
+        let cmd = self.allocate_primary_command_buffer()?;
+        self.begin_one_time(cmd)?;
+        self.shader_or_transfer_to_transfer_read_barrier(cmd);
+        let layer_stride = context as u64 * row_bytes;
+        let mut copies = Vec::with_capacity(layers as usize);
+        for l in 0..layers as u64 {
+            copies.push(vk::BufferCopy {
+                src_offset: l * layer_stride,
+                dst_offset: l * per_layer,
+                size: per_layer,
+            });
+        }
+        unsafe {
+            self.device.cmd_copy_buffer(cmd, src.buffer, staging.buffer, &copies);
+        }
+        self.submit_and_wait(cmd)?;
+        let mut out = vec![0u8; total as usize];
+        unsafe {
+            let ptr = self
+                .device
+                .map_memory(staging.memory, 0, total, vk::MemoryMapFlags::empty())
+                .context("map KV prefix readback")? as *const u8;
+            std::ptr::copy_nonoverlapping(ptr, out.as_mut_ptr(), out.len());
+            self.device.unmap_memory(staging.memory);
+            self.device.free_command_buffers(self.command_pool, &[cmd]);
+        }
+        Ok(out)
+    }
+
+    /// Restore `[layer][0..prefix_len]` into a packed KV-cache buffer in a single GPU transfer.
+    pub fn write_kv_prefix(
+        &self,
+        dst: &GpuBuffer,
+        layers: u32,
+        context: u32,
+        prefix_len: u32,
+        row_bytes: u64,
+        data: &[u8],
+    ) -> Result<()> {
+        let per_layer = prefix_len as u64 * row_bytes;
+        let total = layers as u64 * per_layer;
+        if total == 0 {
+            return Ok(());
+        }
+        if data.len() as u64 != total {
+            bail!("KV prefix snapshot size mismatch: got {}, expected {total}", data.len());
+        }
+        let staging = self.create_buffer(
+            total,
+            vk::BufferUsageFlags::TRANSFER_SRC,
+            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+        )?;
+        unsafe {
+            let ptr = self
+                .device
+                .map_memory(staging.memory, 0, total, vk::MemoryMapFlags::empty())
+                .context("map KV prefix upload")? as *mut u8;
+            std::ptr::copy_nonoverlapping(data.as_ptr(), ptr, data.len());
+            self.device.unmap_memory(staging.memory);
+        }
+        let cmd = self.allocate_primary_command_buffer()?;
+        self.begin_one_time(cmd)?;
+        let layer_stride = context as u64 * row_bytes;
+        let mut copies = Vec::with_capacity(layers as usize);
+        for l in 0..layers as u64 {
+            copies.push(vk::BufferCopy {
+                src_offset: l * per_layer,
+                dst_offset: l * layer_stride,
+                size: per_layer,
+            });
+        }
+        unsafe {
+            self.device.cmd_copy_buffer(cmd, staging.buffer, dst.buffer, &copies);
+        }
+        self.transfer_to_compute_barrier(cmd);
+        self.submit_and_wait(cmd)?;
+        unsafe {
+            self.device.free_command_buffers(self.command_pool, &[cmd]);
+        }
+        Ok(())
     }
 
     pub fn upload_f32(&self, dst: &GpuBuffer, values: &[f32]) -> Result<()> {

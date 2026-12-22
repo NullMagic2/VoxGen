@@ -30,6 +30,8 @@ use std::{fs, path::{Path, PathBuf}, sync::Arc, time::Instant};
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum BaseFormatArg {
     Auto,
+    #[value(name = "q4_0", alias = "q4-0")]
+    Q4_0,
     #[value(name = "q8_0", alias = "q8-0")]
     Q8_0,
     F16,
@@ -97,6 +99,10 @@ struct Args {
     /// Persistent BaseLM + ResidualLM KV-cache positions. VoxCPM2 generation max is 8192.
     #[arg(long, default_value_t = 8192)]
     max_context: u32,
+
+    /// Omit the 92 MiB AudioVAE encoder from GPU memory (requires pre-cached reference latents on disk).
+    #[arg(long = "skip-vae-encoder")]
+    skip_vae_encoder: bool,
 
     /// Start the HTTP API even when no model is supplied. Models can then be loaded with POST /v1/models/load.
     #[arg(long)]
@@ -456,6 +462,7 @@ fn main() -> Result<()> {
     }
     let requested = match args.base_format {
         BaseFormatArg::Auto => None,
+        BaseFormatArg::Q4_0 => Some(BaseFormat::Q4_0),
         BaseFormatArg::Q8_0 => Some(BaseFormat::Q8_0),
         BaseFormatArg::F16 => Some(BaseFormat::F16),
     };
@@ -536,7 +543,7 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
-    let runtime = Arc::new(Runtime::load(
+    let runtime = Arc::new(Runtime::load_with_options(
         &base,
         args.acoustic.as_deref(),
         requested,
@@ -544,6 +551,7 @@ fn main() -> Result<()> {
         execution_mode,
         xtx_tuning,
         args.max_context,
+        args.skip_vae_encoder,
     )?);
     let status = runtime.status();
     eprintln!("[VoxGen] GPU: {} (Vulkan{})", status.gpu.name, status.gpu.index);

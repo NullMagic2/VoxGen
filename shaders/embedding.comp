@@ -30,6 +30,16 @@ float load_weight(uint row, uint col) {
         uint row_bytes = pc.cols * 2u;
         return load_f16(pc.weight_offset + row * row_bytes + col * 2u);
     }
+    if (pc.dtype == 2u) { // GGML_TYPE_Q4_0
+        uint blocks_per_row = pc.cols / 32u;
+        uint block = row * blocks_per_row + (col >> 5u);
+        uint base = pc.weight_offset + block * 18u;
+        float d = load_f16(base);
+        uint local = col & 31u;
+        uint b = load_u8(base + 2u + (local & 15u));
+        uint nib = local < 16u ? (b & 15u) : (b >> 4u);
+        return d * float(int(nib) - 8);
+    }
     // GGML_TYPE_Q8_0: fp16 scale + 32 signed bytes per 32-value block.
     uint blocks_per_row = pc.cols / 32u;
     uint block = row * blocks_per_row + col / 32u;

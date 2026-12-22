@@ -150,7 +150,7 @@ This makes the engine better suited to persistent characters, narration, reading
 
 VoxGen avoids much of the runtime overhead associated with a general-purpose Python ML framework.
 
-The current configuration supports a **Q8_0 BaseLM** together with the **F16 acoustic model**, significantly reducing model memory requirements compared with a full BF16 runtime.
+The current configuration supports **Q4_0 / Q8_0 / F16 BaseLM** together with **Q8_0 / F16 acoustic models**, plus `--max-context`, `--skip-vae-encoder` (with disk-cached reference latents), and TTS-mode LM-head/embedding offloading — bringing total VRAM down to **~1.65 GiB** with `Q4_0` BaseLM + `Q8_0` Acoustic and `--max-context 1024`.
 
 The native engine also keeps direct control over:
 
@@ -220,9 +220,11 @@ VoxGen runs VoxCPM2-compatible GGUF components. You need **one BaseLM** (pick on
 
 | File | Precision | Size | Role |
 |---|---|---|---|
+| `VoxCPM2-BaseLM-Q4_0.gguf` | Q4_0 | ~1.0 GB | Smallest BaseLM (`~1.65 GiB` total VRAM with `Acoustic-Q8_0` and `--max-context 1024`); generate locally via `tools/quantize_voxcpm2.py` |
 | `VoxCPM2-BaseLM-Q8_0.gguf` | Q8_0 | ~1.6 GB | Base language model, recommended — halves the download with negligible quality loss |
 | `VoxCPM2-BaseLM-F16.gguf` | F16 | ~3.0 GB | Base language model, full precision |
-| `VoxCPM2-Acoustic-F16.gguf` | F16 | ~1.7 GB | Acoustic stack (ResidualLM + FSQ + LocEnc/LocDiT + AudioVAE) — always required |
+| `VoxCPM2-Acoustic-Q8_0.gguf` | Q8_0 | ~1.0 GB | Quantized acoustic transformer stacks (AudioVAE & projections stay F16); generate locally via `tools/quantize_voxcpm2.py` |
+| `VoxCPM2-Acoustic-F16.gguf` | F16 | ~1.7 GB | Acoustic stack (ResidualLM + FSQ + LocEnc/LocDiT + AudioVAE) — full precision |
 
 Community GGUF conversions of the upstream `openbmb/VoxCPM2` weights are available at `DennisHuang648/VoxCPM2-GGUF` on Hugging Face:
 

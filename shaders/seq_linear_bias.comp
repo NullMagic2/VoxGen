@@ -8,6 +8,7 @@ layout(push_constant) uniform Push{
  uint weight_dtype; uint bias_dtype; uint tokens; uint input_stride;
  uint output_stride; uint input_base; uint output_base; uint has_bias; float alpha;
 } pc;
+const uint TILE_T = 22u;
 shared float partial[256];
 uint load_u8(uint o){uint v=model.w[o>>2u]; return (v>>((o&3u)*8u))&255u;}
 float f16_at(uint o){uint v=model.w[o>>2u]; uint b=(v>>((o&2u)*8u))&65535u; return unpackHalf2x16(b).x;}
@@ -20,11 +21,19 @@ float weight(uint r,uint c){
  int q=int(load_u8(base+2u+(c&31u))); if(q>=128)q-=256; return f16_at(base)*float(q);
 }
 void main(){
- uint lane=gl_LocalInvocationID.x, row=gl_WorkGroupID.x, tok=gl_WorkGroupID.y;
- if(row>=pc.rows||tok>=pc.tokens)return;
- float s=0.0; uint ib=pc.input_base+tok*pc.input_stride;
- for(uint c=lane;c<pc.cols;c+=256u)s+=weight(row,c)*input_buf.x[ib+c];
- partial[lane]=s; barrier();
- for(uint st=128u;st>0u;st>>=1u){if(lane<st)partial[lane]+=partial[lane+st];barrier();}
- if(lane==0u){float b=pc.has_bias!=0u?scalar(pc.bias_offset+row*(pc.bias_dtype==0u?4u:2u),pc.bias_dtype):0.0; output_buf.y[pc.output_base+tok*pc.output_stride+row]=(partial[0]+b)*pc.alpha;}
+ uint lane=gl_LocalInvocationID.x, row=gl_WorkGroupID.x, t0=gl_WorkGroupID.y*TILE_T;
+ if(row>=pc.rows||t0>=pc.tokens)return;
+ uint nt=min(TILE_T,pc.tokens-t0);
+ float s[TILE_T]; for(uint t=0u;t<TILE_T;t++)s[t]=0.0;
+ for(uint c=lane;c<pc.cols;c+=256u){
+  float w=weight(row,c);
+  for(uint t=0u;t<nt;t++)s[t]+=w*input_buf.x[pc.input_base+(t0+t)*pc.input_stride+c];
+ }
+ float b=pc.has_bias!=0u?scalar(pc.bias_offset+row*(pc.bias_dtype==0u?4u:2u),pc.bias_dtype):0.0;
+ for(uint t=0u;t<nt;t++){
+  partial[lane]=s[t]; barrier();
+  for(uint st=128u;st>0u;st>>=1u){if(lane<st)partial[lane]+=partial[lane+st];barrier();}
+  if(lane==0u)output_buf.y[pc.output_base+(t0+t)*pc.output_stride+row]=(partial[0]+b)*pc.alpha;
+  barrier();
+ }
 }

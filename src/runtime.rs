@@ -1,7 +1,7 @@
 use crate::{
     acoustic::{AcousticConfig, FsqResult, ResidualBenchmark, ResidualFsqEngine, ResidualStepResult, StopPrediction},
     audiovae::{AudioDecodeStats, AudioEncodeStats, AudioPadSide, AudioVaeEngine, AudioVaeState},
-    baselm::{BaseLmBenchmark, BaseLmConfig, BaseLmEngine, BaseLmGpuStep, BaseLmStepResult},
+    baselm::{BaseLmBenchmark, BaseLmConfig, BaseLmEngine, BaseLmGpuStep, BaseLmLoadOptions, BaseLmStepResult},
     conditioning::{self, ConditioningPlanSummary, PrefixPosition},
     gguf::{self, BaseFormat, GgufSummary},
     local::{CfmOptions, CfmResult, LocDitResult, LocEncResult, LocalConfig, LocalEngine},
@@ -139,6 +139,171 @@ struct AudioConditioningCacheEntry {
     patches: Vec<Vec<f32>>,
 }
 
+#[derive(Debug, Clone)]
+struct ReferenceKvSnapshot {
+    fingerprint: (u64, u64),
+    prefix_len: u32,
+    base_k: Vec<u8>,
+    base_v: Vec<u8>,
+    res_k: Vec<u8>,
+    res_v: Vec<u8>,
+}
+
+#[derive(Debug, Default)]
+struct ReferenceKvCache {
+    active: Option<(u64, u64, u32)>,
+    snapshots: Vec<ReferenceKvSnapshot>,
+}
+
+const LATENT_CACHE_MAGIC: &[u8; 8] = b"VXLT0001";
+
+fn fnv1a_128_bytes(bytes: &[u8]) -> (u64, u64) {
+    let mut h1: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut h2: u64 = 0x8422_2325_cbf2_9ce4;
+    for &b in bytes {
+        h1 ^= b as u64;
+        h1 = h1.wrapping_mul(0x0000_0100_0000_01b3);
+        h2 ^= (b.wrapping_add(0x5a)) as u64;
+        h2 = h2.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+    (h1, h2)
+}
+
+fn ref_prefix_fingerprint(positions: &[PrefixPosition]) -> (u64, u64) {
+    let mut h1: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut h2: u64 = 0x8422_2325_cbf2_9ce4;
+    let mut mix = |v: u64| {
+        h1 ^= v;
+        h1 = h1.wrapping_mul(0x0000_0100_0000_01b3);
+        h2 ^= v.rotate_left(17).wrapping_add(0x9e37_79b9_7f4a_7c15);
+        h2 = h2.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    };
+    mix(positions.len() as u64);
+    for p in positions {
+        match p {
+            PrefixPosition::Text(tok) => {
+                mix(1);
+                mix(*tok as u64);
+            }
+            PrefixPosition::Audio(patch) => {
+                mix(2);
+                mix(patch.len() as u64);
+                for &f in patch {
+                    mix(f.to_bits() as u64);
+                }
+            }
+        }
+    }
+    (h1, h2)
+}
+
+fn latent_disk_cache_path(key: &AudioConditioningCacheKey) -> Option<PathBuf> {
+    let base_dir = if let Ok(custom) = std::env::var("VOXGEN_LATENT_CACHE_DIR") {
+        let trimmed = custom.trim();
+        if trimmed.is_empty() { return None; }
+        PathBuf::from(trimmed)
+    } else if let Ok(xdg) = std::env::var("XDG_CACHE_HOME") {
+        PathBuf::from(xdg).join("voxgen").join("latents")
+    } else if let Ok(home) = std::env::var("HOME") {
+        PathBuf::from(home).join(".cache").join("voxgen").join("latents")
+    } else {
+        return None;
+    };
+    let mut sig = Vec::new();
+    sig.extend_from_slice(key.path.to_string_lossy().as_bytes());
+    sig.extend_from_slice(&key.size.to_le_bytes());
+    sig.extend_from_slice(&key.modified_ns.unwrap_or(0).to_le_bytes());
+    sig.push(match key.pad_side { AudioPadSide::Left => 0, AudioPadSide::Right => 1 });
+    let (h1, h2) = fnv1a_128_bytes(&sig);
+    Some(base_dir.join(format!("{h1:016x}{h2:016x}.voxlatents")))
+}
+
+fn read_latent_disk_cache(path: &Path, expected_pad: AudioPadSide) -> Option<(AudioEncodeStats, Vec<Vec<f32>>)> {
+    let bytes = fs::read(path).ok()?;
+    if bytes.len() < 64 || &bytes[0..8] != LATENT_CACHE_MAGIC {
+        return None;
+    }
+    let pad_u32 = u32::from_le_bytes(bytes[8..12].try_into().ok()?);
+    let pad_side = match pad_u32 {
+        0 => AudioPadSide::Left,
+        1 => AudioPadSide::Right,
+        _ => return None,
+    };
+    if pad_side != expected_pad {
+        return None;
+    }
+    let n_patches = u32::from_le_bytes(bytes[12..16].try_into().ok()?) as usize;
+    let expected_len = 64usize.checked_add(n_patches.checked_mul(256 * 4)?)?;
+    if bytes.len() != expected_len || n_patches == 0 {
+        return None;
+    }
+    let source_sample_rate = u32::from_le_bytes(bytes[16..20].try_into().ok()?);
+    let source_channels = u32::from_le_bytes(bytes[20..24].try_into().ok()?) as u16;
+    let source_samples_mono = u64::from_le_bytes(bytes[24..32].try_into().ok()?) as usize;
+    let resampled_samples = u64::from_le_bytes(bytes[32..40].try_into().ok()?) as usize;
+    let padded_samples = u64::from_le_bytes(bytes[40..48].try_into().ok()?) as usize;
+    let checksum = f64::from_le_bytes(bytes[48..56].try_into().ok()?);
+    let l2 = f64::from_le_bytes(bytes[56..64].try_into().ok()?);
+    let mut patches = Vec::with_capacity(n_patches);
+    let payload = &bytes[64..];
+    for p in 0..n_patches {
+        let mut patch = Vec::with_capacity(256);
+        let base = p * 256 * 4;
+        for i in 0..256 {
+            let off = base + i * 4;
+            let v = f32::from_le_bytes(payload[off..off + 4].try_into().ok()?);
+            if !v.is_finite() {
+                return None;
+            }
+            patch.push(v);
+        }
+        patches.push(patch);
+    }
+    let stats = AudioEncodeStats {
+        source_sample_rate,
+        source_channels,
+        source_samples_mono,
+        resampled_samples,
+        padded_samples,
+        pad_side,
+        latent_frames: n_patches * 4,
+        latent_patches: n_patches,
+        checksum,
+        l2,
+        encode_ms: 0.0,
+        scratch_bytes: 0,
+    };
+    Some((stats, patches))
+}
+
+fn write_latent_disk_cache(path: &Path, stats: &AudioEncodeStats, patches: &[Vec<f32>]) {
+    let Some(parent) = path.parent() else { return; };
+    if fs::create_dir_all(parent).is_err() {
+        return;
+    }
+    let mut buf = Vec::with_capacity(64 + patches.len() * 256 * 4);
+    buf.extend_from_slice(LATENT_CACHE_MAGIC);
+    let pad_u32: u32 = match stats.pad_side { AudioPadSide::Left => 0, AudioPadSide::Right => 1 };
+    buf.extend_from_slice(&pad_u32.to_le_bytes());
+    buf.extend_from_slice(&(patches.len() as u32).to_le_bytes());
+    buf.extend_from_slice(&stats.source_sample_rate.to_le_bytes());
+    buf.extend_from_slice(&(stats.source_channels as u32).to_le_bytes());
+    buf.extend_from_slice(&(stats.source_samples_mono as u64).to_le_bytes());
+    buf.extend_from_slice(&(stats.resampled_samples as u64).to_le_bytes());
+    buf.extend_from_slice(&(stats.padded_samples as u64).to_le_bytes());
+    buf.extend_from_slice(&stats.checksum.to_le_bytes());
+    buf.extend_from_slice(&stats.l2.to_le_bytes());
+    for patch in patches {
+        for &v in patch {
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    let tmp = path.with_extension("voxlatents.tmp");
+    if fs::write(&tmp, &buf).is_ok() {
+        let _ = fs::rename(&tmp, path);
+    }
+}
+
 fn audio_conditioning_cache_key(path: &Path, pad_side: AudioPadSide) -> Result<AudioConditioningCacheKey> {
     let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let meta = fs::metadata(&canonical)
@@ -171,6 +336,10 @@ pub struct Runtime {
     // not repeatedly pay WAV read/resample/encoder cost. The demo prewarms the
     // selected reference after model load, so even the first Speak can hit it.
     conditioning_audio_cache: Mutex<Vec<AudioConditioningCacheEntry>>,
+    // Pre-computed BaseLM + ResidualLM KV-cache prefix snapshots for reference voices.
+    // Reusing the active VRAM prefix costs 0.0 ms; restoring a cached emotion snapshot
+    // takes < 1 ms instead of re-prefilling ~46 reference positions on every sentence.
+    reference_kv_cache: Mutex<ReferenceKvCache>,
     audiovae_engine: Mutex<Option<AudioVaeEngine>>,
     local_engine: Mutex<Option<LocalEngine>>,
     acoustic_engine: Mutex<Option<ResidualFsqEngine>>,
@@ -197,14 +366,28 @@ impl Runtime {
         xtx_tuning: XtxTuning,
         max_context: u32,
     ) -> Result<Self> {
+        Self::load_with_options(base, acoustic, requested, gpu_index, mode, xtx_tuning, max_context, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn load_with_options(
+        base: &Path,
+        acoustic: Option<&Path>,
+        requested: Option<BaseFormat>,
+        gpu_index: Option<usize>,
+        mode: ExecutionMode,
+        xtx_tuning: XtxTuning,
+        max_context: u32,
+        skip_vae_encoder: bool,
+    ) -> Result<Self> {
         let profiler = Arc::new(Profiler::default());
-        let base_summary = {
+        let base_summary_raw = {
             let _s = profiler.scope("gguf_baselm_index");
             gguf::load_summary(base)?
         };
-        let base_format = base_summary.validate_baselm(requested)?;
-        let tokenizer = VoxTokenizer::from_gguf(&base_summary)?;
-        let acoustic_summary = if let Some(path) = acoustic {
+        let base_format = base_summary_raw.validate_baselm(requested)?;
+        let tokenizer = VoxTokenizer::from_gguf(&base_summary_raw)?;
+        let acoustic_summary_raw = if let Some(path) = acoustic {
             let _s = profiler.scope("gguf_acoustic_index");
             let s = gguf::load_summary(path)?;
             s.validate_acoustic_f16()?;
@@ -216,22 +399,38 @@ impl Runtime {
             let _s = profiler.scope("vulkan_init");
             VulkanContext::new(gpu_index, mode, xtx_tuning)?
         };
-        let base_engine = {
+        // In TTS mode (when --acoustic is loaded), BaseLM never computes text logits
+        // and only looks up ~10-40 text token rows per sentence. Omitting `output.weight`
+        // (-152 MiB) and keeping `token_embd.weight` mmap'd on CPU (-152 MiB) saves
+        // ~305 MiB VRAM with zero quality change.
+        let base_opts = if acoustic_summary_raw.is_some() {
+            BaseLmLoadOptions { skip_lm_head: true, cpu_token_embed: true }
+        } else {
+            BaseLmLoadOptions::default()
+        };
+        let (base_engine, base_summary) = {
             let _s = profiler.scope("baselm_gpu_init");
-            BaseLmEngine::new(&gpu, &base_summary, base_format, max_context)?
+            BaseLmEngine::new_with_options(&gpu, &base_summary_raw, base_format, max_context, base_opts)?
         };
         let baselm_allocated = base_engine.allocated_bytes();
         let baselm_kv = base_engine.config.kv_cache_bytes();
 
-        let acoustic_engine = if let Some(s) = acoustic_summary.as_ref() {
+        let (acoustic_engine, acoustic_summary) = if let Some(s) = acoustic_summary_raw.as_ref() {
             let _scope = profiler.scope("residual_fsq_gpu_init");
-            Some(ResidualFsqEngine::new(&gpu, s, &base_engine.config, max_context)?)
+            let (ae, packed_a) = ResidualFsqEngine::new_with_options(
+                &gpu,
+                s,
+                &base_engine.config,
+                max_context,
+                skip_vae_encoder,
+            )?;
+            (Some(ae), Some(packed_a))
         } else {
-            None
+            (None, None)
         };
         let audiovae_engine = if let Some(s) = acoustic_summary.as_ref() {
             let _scope = profiler.scope("audiovae_gpu_init");
-            Some(AudioVaeEngine::new(&gpu, s)?)
+            Some(AudioVaeEngine::new_with_options(&gpu, s, skip_vae_encoder)?)
         } else { None };
         let local_engine = match (acoustic_summary.as_ref(), acoustic_engine.as_ref()) {
             (Some(s), Some(ae)) => {
@@ -251,10 +450,10 @@ impl Runtime {
             .saturating_add(acoustic_allocated.unwrap_or(0))
             .saturating_add(local_allocated.unwrap_or(0));
         let memory = MemoryPlan {
-            baselm_gguf_data_bytes: base_summary.data_bytes()?,
+            baselm_gguf_data_bytes: base_engine.model_data_buffer().size,
             baselm_kv_cache_bytes: baselm_kv,
             baselm_allocated_bytes: baselm_allocated,
-            acoustic_gguf_data_bytes: acoustic_summary.as_ref().map(GgufSummary::data_bytes).transpose()?,
+            acoustic_gguf_data_bytes: acoustic_engine.as_ref().map(|e| e.model_data_buffer().size),
             residual_kv_cache_bytes: residual_kv,
             acoustic_allocated_bytes: acoustic_allocated,
             local_allocated_bytes: local_allocated,
@@ -277,6 +476,7 @@ impl Runtime {
         let active_context_length = base_engine.config.active_context_length;
         Ok(Self {
             conditioning_audio_cache: Mutex::new(Vec::new()),
+            reference_kv_cache: Mutex::new(ReferenceKvCache::default()),
             audiovae_engine: Mutex::new(audiovae_engine),
             local_engine: Mutex::new(local_engine),
             acoustic_engine: Mutex::new(acoustic_engine),
@@ -317,6 +517,7 @@ impl Runtime {
         let acoustic_ready = acoustic_state.is_some();
         let local_ready = local_state.is_some();
         let audio_guard = self.audiovae_engine.lock().unwrap();
+        let audio_encoder_ready = audio_guard.as_ref().map(|e| e.encoder_loaded).unwrap_or(false);
         let audio_state = audio_guard.as_ref().map(|e| AudioVaeState { ready: true, config: e.config.clone(), scratch_bytes: e.scratch_bytes() });
         let audio_ready = audio_state.is_some();
         let mut memory = self.memory.clone();
@@ -332,7 +533,7 @@ impl Runtime {
             locenc_inference_ready: local_ready,
             locdit_estimator_ready: local_ready,
             cfm_solver_ready: local_ready,
-            audiovae_encoder_ready: audio_ready,
+            audiovae_encoder_ready: audio_encoder_ready,
             audiovae_decoder_ready: audio_ready,
             latent_conditioning_ready: local_ready,
             wav_conditioning_ready: audio_ready && local_ready,
@@ -364,38 +565,51 @@ impl Runtime {
         self.gpu.reset_gpu_profile();
     }
 
+    fn invalidate_active_kv_prefix(&self) {
+        if let Ok(mut cache) = self.reference_kv_cache.lock() {
+            cache.active = None;
+        }
+    }
+
     pub fn reset_baselm(&self) {
+        self.invalidate_active_kv_prefix();
         if let Some(engine) = self.baselm.lock().unwrap().as_mut() { engine.reset(); }
     }
 
     pub fn reset_residual(&self) {
+        self.invalidate_active_kv_prefix();
         if let Some(engine) = self.acoustic_engine.lock().unwrap().as_mut() { engine.reset(); }
     }
 
     pub fn reset_pipeline(&self) {
-        self.reset_baselm();
-        self.reset_residual();
+        self.invalidate_active_kv_prefix();
+        if let Some(engine) = self.baselm.lock().unwrap().as_mut() { engine.reset(); }
+        if let Some(engine) = self.acoustic_engine.lock().unwrap().as_mut() { engine.reset(); }
     }
 
     pub fn decode_token(&self, token_id: u32, top_k: usize) -> Result<BaseLmStepResult> {
+        self.invalidate_active_kv_prefix();
         let mut guard = self.baselm.lock().unwrap();
         let engine = guard.as_mut().context("BaseLM engine unavailable")?;
         engine.decode_token(&self.gpu, &self.base, token_id, top_k)
     }
 
     pub fn decode_embedding(&self, embedding: &[f32], top_k: usize) -> Result<BaseLmStepResult> {
+        self.invalidate_active_kv_prefix();
         let mut guard = self.baselm.lock().unwrap();
         let engine = guard.as_mut().context("BaseLM engine unavailable")?;
         engine.decode_embedding(&self.gpu, &self.base, embedding, top_k)
     }
 
     pub fn prefill_tokens(&self, tokens: &[u32], top_k_last: usize) -> Result<BaseLmStepResult> {
+        self.invalidate_active_kv_prefix();
         let mut guard = self.baselm.lock().unwrap();
         let engine = guard.as_mut().context("BaseLM engine unavailable")?;
         engine.prefill_tokens(&self.gpu, &self.base, tokens, top_k_last)
     }
 
     pub fn benchmark_baselm(&self, token_id: u32, warmup: u32, iterations: u32) -> Result<BaseLmBenchmark> {
+        self.invalidate_active_kv_prefix();
         let mut guard = self.baselm.lock().unwrap();
         let engine = guard.as_mut().context("BaseLM engine unavailable")?;
         engine.benchmark(&self.gpu, &self.base, token_id, warmup, iterations)
@@ -480,89 +694,174 @@ impl Runtime {
         Ok(self.conditioning_prefill_result(&plan))
     }
 
-    fn prefill_conditioning_plan(&self, plan: &conditioning::ConditioningPlan) -> Result<()> {
+    fn prefill_positions_range(&self, positions: &[PrefixPosition]) -> Result<()> {
         let acoustic_summary = self.acoustic.as_ref().context("--acoustic is required for latent conditioning")?;
-        self.reset_pipeline();
-        if self.gpu.mode == ExecutionMode::Xtx7900 {
-            // Pass 3: record contiguous text-prefix positions from BaseLM and ResidualLM
-            // into one shared command buffer. The autoregressive dependency is preserved by
-            // barriers between positions, but the CPU only submits/waits once per batch.
-            // Live streaming uses a wider submission batch to cut CPU/driver wait
-            // boundaries on the TTFA-critical text prefill. Offline timestamp profiling
-            // retains 16 positions so query/command-buffer accounting stays bounded.
-            let xtx_prefill_batch_positions: usize = if self.gpu.gpu_profiling_enabled() { 16 } else { 32 };
-            let mut index = 0usize;
-            while index < plan.positions.len() {
-                match &plan.positions[index] {
-                    PrefixPosition::Text(_) => {
-                        let run_start = index;
-                        while index < plan.positions.len() && matches!(&plan.positions[index], PrefixPosition::Text(_)) { index += 1; }
-                        let run_end = index;
-                        let mut batch_start = run_start;
-                        while batch_start < run_end {
-                            let batch_end = (batch_start + xtx_prefill_batch_positions).min(run_end);
-                            let mut base_guard = self.baselm.lock().unwrap();
-                            let mut residual_guard = self.acoustic_engine.lock().unwrap();
-                            let base = base_guard.as_mut().context("BaseLM unavailable")?;
-                            let residual = residual_guard.as_mut().context("ResidualLM unavailable")?;
-                            let cmd = base.prefill_command_buffer();
-                            self.gpu.begin_one_time(cmd)?;
-                            let batch_span = self.gpu.gpu_profile_begin(cmd, "prefill.cross_engine_batch");
-                            for position in &plan.positions[batch_start..batch_end] {
-                                let PrefixPosition::Text(token) = position else { unreachable!() };
-                                let _ = base.record_token_gpu_only_in(&self.gpu, &self.base, *token, cmd)?;
-                                self.gpu.compute_barrier(cmd);
-                                let _ = residual.record_text_prefix_from_gpu_base_in(
-                                    &self.gpu, acoustic_summary, base.output_buffer(), cmd,
-                                )?;
-                                self.gpu.compute_barrier(cmd);
-                            }
-                            self.gpu.gpu_profile_end(cmd, batch_span);
-                            self.gpu.submit_and_wait(cmd)?;
-                            batch_start = batch_end;
-                        }
-                    }
-                    PrefixPosition::Audio(patch) => {
-                        // Audio-prefix positions still use the proven LocEnc -> BaseLM ->
-                        // ResidualLM path. Text prefill is normally the dominant startup run.
-                        let mut base_guard = self.baselm.lock().unwrap();
-                        let mut residual_guard = self.acoustic_engine.lock().unwrap();
-                        let mut local_guard = self.local_engine.lock().unwrap();
-                        let base = base_guard.as_mut().context("BaseLM unavailable")?;
-                        let residual = residual_guard.as_mut().context("ResidualLM unavailable")?;
-                        let local = local_guard.as_mut().context("LocEnc unavailable")?;
-                        local.encode_patch_gpu_only(&self.gpu, acoustic_summary, &base.config, patch)?;
-                        let _ = base.decode_embedding_from_gpu_only(&self.gpu, &self.base, local.locenc_output_buffer())?;
-                        let _ = residual.step_from_gpu_base_and_embedding_gpu_only(&self.gpu, acoustic_summary, base.output_buffer(), local.locenc_output_buffer())?;
+        // Batch contiguous text-prefix positions into one command buffer on BOTH modes:
+        // Xtx7900 uses 32 (16 when profiling), Normal uses 8 (keeps each submission well
+        // below Linux amdgpu's hang watchdog while cutting ~87% of CPU/GPU sync stalls).
+        let text_batch_positions: usize = if self.gpu.mode == ExecutionMode::Xtx7900 {
+            if self.gpu.gpu_profiling_enabled() { 16 } else { 32 }
+        } else {
+            8
+        };
+        let mut index = 0usize;
+        while index < positions.len() {
+            match &positions[index] {
+                PrefixPosition::Text(_) => {
+                    let run_start = index;
+                    while index < positions.len() && matches!(&positions[index], PrefixPosition::Text(_)) {
                         index += 1;
                     }
-                }
-            }
-        } else {
-            // Normal mode remains the correctness/reference implementation.
-            for position in &plan.positions {
-                match position {
-                    PrefixPosition::Text(token) => {
-                        let mut base_guard=self.baselm.lock().unwrap();let mut residual_guard=self.acoustic_engine.lock().unwrap();
-                        let base=base_guard.as_mut().context("BaseLM unavailable")?;let residual=residual_guard.as_mut().context("ResidualLM unavailable")?;
-                        let _=base.decode_token_gpu_only(&self.gpu,&self.base,*token)?;let _=residual.step_text_prefix_from_gpu_base_gpu_only(&self.gpu,acoustic_summary,base.output_buffer())?;
-                    }
-                    PrefixPosition::Audio(patch) => {
-                        // Lock order matches status(): BaseLM -> ResidualLM -> Local.
+                    let run_end = index;
+                    let mut batch_start = run_start;
+                    while batch_start < run_end {
+                        let batch_end = (batch_start + text_batch_positions).min(run_end);
                         let mut base_guard = self.baselm.lock().unwrap();
                         let mut residual_guard = self.acoustic_engine.lock().unwrap();
-                        let mut local_guard = self.local_engine.lock().unwrap();
                         let base = base_guard.as_mut().context("BaseLM unavailable")?;
                         let residual = residual_guard.as_mut().context("ResidualLM unavailable")?;
-                        let local = local_guard.as_mut().context("LocEnc unavailable")?;
-                        local.encode_patch_gpu_only(&self.gpu, acoustic_summary, &base.config, patch)?;
-                        let _ = base.decode_embedding_from_gpu_only(&self.gpu, &self.base, local.locenc_output_buffer())?;
-                        let _ = residual.step_from_gpu_base_and_embedding_gpu_only(&self.gpu, acoustic_summary, base.output_buffer(), local.locenc_output_buffer())?;
+                        let tokens: Vec<u32> = positions[batch_start..batch_end]
+                            .iter()
+                            .map(|p| match p {
+                                PrefixPosition::Text(tok) => *tok,
+                                _ => unreachable!(),
+                            })
+                            .collect();
+                        base.stage_prefill_token_batch(&self.gpu, &tokens)?;
+                        let cmd = base.prefill_command_buffer();
+                        self.gpu.begin_one_time(cmd)?;
+                        let batch_span = self.gpu.gpu_profile_begin(cmd, "prefill.cross_engine_batch");
+                        for (slot, &token) in tokens.iter().enumerate() {
+                            let _ = base.record_prefill_token_gpu_only_in(&self.gpu, &self.base, token, slot, cmd)?;
+                            self.gpu.compute_barrier(cmd);
+                            let _ = residual.record_text_prefix_from_gpu_base_in(
+                                &self.gpu,
+                                acoustic_summary,
+                                base.output_buffer(),
+                                cmd,
+                            )?;
+                            self.gpu.compute_barrier(cmd);
+                        }
+                        self.gpu.gpu_profile_end(cmd, batch_span);
+                        self.gpu.submit_and_wait(cmd)?;
+                        batch_start = batch_end;
                     }
+                }
+                PrefixPosition::Audio(patch) => {
+                    // Lock order matches status(): BaseLM -> ResidualLM -> Local.
+                    let mut base_guard = self.baselm.lock().unwrap();
+                    let mut residual_guard = self.acoustic_engine.lock().unwrap();
+                    let mut local_guard = self.local_engine.lock().unwrap();
+                    let base = base_guard.as_mut().context("BaseLM unavailable")?;
+                    let residual = residual_guard.as_mut().context("ResidualLM unavailable")?;
+                    let local = local_guard.as_mut().context("LocEnc unavailable")?;
+                    let cmd = base.prefill_command_buffer();
+                    self.gpu.begin_one_time(cmd)?;
+                    let upload_staging = local.record_encode_patch_in(&self.gpu, acoustic_summary, &base.config, patch, cmd)?;
+                    let _ = base.record_embedding_from_gpu_only_in(&self.gpu, &self.base, local.locenc_output_buffer(), cmd)?;
+                    let _ = residual.record_step_from_gpu_base_and_embedding_in(
+                        &self.gpu,
+                        acoustic_summary,
+                        base.output_buffer(),
+                        local.locenc_output_buffer(),
+                        cmd,
+                    )?;
+                    self.gpu.submit_and_wait(cmd)?;
+                    drop(upload_staging);
+                    index += 1;
                 }
             }
         }
         Ok(())
+    }
+
+    fn ensure_reference_kv_prefix(&self, ref_positions: &[PrefixPosition]) -> Result<()> {
+        let prefix_len = u32::try_from(ref_positions.len()).context("reference prefix exceeds u32")?;
+        if prefix_len == 0 {
+            self.reset_pipeline();
+            return Ok(());
+        }
+        let fp = ref_prefix_fingerprint(ref_positions);
+        // Fast path 1: exact same reference prefix is already resident in VRAM positions 0..prefix_len.
+        {
+            let cache = self.reference_kv_cache.lock().unwrap();
+            if cache.active == Some((fp.0, fp.1, prefix_len)) {
+                let mut base_guard = self.baselm.lock().unwrap();
+                let mut residual_guard = self.acoustic_engine.lock().unwrap();
+                let base = base_guard.as_mut().context("BaseLM unavailable")?;
+                let residual = residual_guard.as_mut().context("ResidualLM unavailable")?;
+                if base.position() >= prefix_len && residual.position() >= prefix_len {
+                    base.rewind(prefix_len)?;
+                    residual.rewind(prefix_len)?;
+                    return Ok(());
+                }
+            }
+        }
+        // Fast path 2: restore saved ~1.6 MiB KV prefix snapshot from host RAM (< 1 ms).
+        let cached_snap = {
+            let cache = self.reference_kv_cache.lock().unwrap();
+            cache
+                .snapshots
+                .iter()
+                .rev()
+                .find(|s| s.fingerprint == fp && s.prefix_len == prefix_len)
+                .cloned()
+        };
+        if let Some(snap) = cached_snap {
+            {
+                let mut base_guard = self.baselm.lock().unwrap();
+                let mut residual_guard = self.acoustic_engine.lock().unwrap();
+                let base = base_guard.as_mut().context("BaseLM unavailable")?;
+                let residual = residual_guard.as_mut().context("ResidualLM unavailable")?;
+                base.restore_kv_prefix(&self.gpu, prefix_len, &snap.base_k, &snap.base_v)?;
+                residual.restore_kv_prefix(&self.gpu, prefix_len, &snap.res_k, &snap.res_v)?;
+            }
+            self.reference_kv_cache.lock().unwrap().active = Some((fp.0, fp.1, prefix_len));
+            return Ok(());
+        }
+        // Cold miss: prefill reference prefix once, snapshot to host RAM (4-entry LRU), and mark active.
+        self.reset_pipeline();
+        self.prefill_positions_range(ref_positions)?;
+        let (base_k, base_v, res_k, res_v) = {
+            let base_guard = self.baselm.lock().unwrap();
+            let residual_guard = self.acoustic_engine.lock().unwrap();
+            let base = base_guard.as_ref().context("BaseLM unavailable")?;
+            let residual = residual_guard.as_ref().context("ResidualLM unavailable")?;
+            let (bk, bv) = base.snapshot_kv_prefix(&self.gpu, prefix_len)?;
+            let (rk, rv) = residual.snapshot_kv_prefix(&self.gpu, prefix_len)?;
+            (bk, bv, rk, rv)
+        };
+        let mut cache = self.reference_kv_cache.lock().unwrap();
+        cache.snapshots.retain(|s| !(s.fingerprint == fp && s.prefix_len == prefix_len));
+        cache.snapshots.push(ReferenceKvSnapshot {
+            fingerprint: fp,
+            prefix_len,
+            base_k,
+            base_v,
+            res_k,
+            res_v,
+        });
+        if cache.snapshots.len() > 4 {
+            let excess = cache.snapshots.len() - 4;
+            cache.snapshots.drain(0..excess);
+        }
+        cache.active = Some((fp.0, fp.1, prefix_len));
+        Ok(())
+    }
+
+    fn prefill_conditioning_plan(&self, plan: &conditioning::ConditioningPlan) -> Result<()> {
+        let ref_prefix_len = if plan.summary.reference_patches > 0 {
+            plan.summary.reference_patches + 2
+        } else {
+            0
+        };
+        if ref_prefix_len > 0 && ref_prefix_len <= plan.positions.len() {
+            self.ensure_reference_kv_prefix(&plan.positions[..ref_prefix_len])?;
+            self.prefill_positions_range(&plan.positions[ref_prefix_len..])
+        } else {
+            self.reset_pipeline();
+            self.prefill_positions_range(&plan.positions)
+        }
     }
 
     fn conditioning_prefill_result(&self, plan: &conditioning::ConditioningPlan) -> ConditioningPrefillResult {
@@ -657,9 +956,9 @@ impl Runtime {
         Ok((stats,latents.chunks_exact(256).map(|x|x.to_vec()).collect()))
     }
 
-    /// Cache the expensive AudioVAE conditioning encode by canonical file identity.
-    /// A four-entry LRU-like window is enough for the demo's neutral + emotional
-    /// references without making model lifetime depend on an unbounded file cache.
+    /// Cache the expensive AudioVAE conditioning encode by canonical file identity in both
+    /// RAM (4-entry LRU) and on disk (`~/.cache/voxgen/latents/*.voxlatents`). Disk hits
+    /// allow `--skip-vae-encoder` to omit the 92 MiB AudioVAE encoder from VRAM completely.
     pub fn audiovae_encode_wav_patches_cached(&self,path:&Path,pad_side:AudioPadSide)->Result<(AudioEncodeStats,Vec<Vec<f32>>)> {
         let key=audio_conditioning_cache_key(path,pad_side)?;
         if let Ok(cache)=self.conditioning_audio_cache.lock() {
@@ -670,7 +969,21 @@ impl Runtime {
                 return Ok((stats,hit.patches.clone()));
             }
         }
+        let disk_path = latent_disk_cache_path(&key);
+        if let Some(dp) = disk_path.as_ref() {
+            if let Some((stats, patches)) = read_latent_disk_cache(dp, pad_side) {
+                if let Ok(mut cache) = self.conditioning_audio_cache.lock() {
+                    cache.retain(|entry| !(entry.key.path==key.path && entry.key.pad_side==key.pad_side));
+                    cache.push(AudioConditioningCacheEntry{key, stats: stats.clone(), patches: patches.clone()});
+                    if cache.len()>4 { let excess=cache.len()-4; cache.drain(0..excess); }
+                }
+                return Ok((stats, patches));
+            }
+        }
         let (stats,patches)=self.audiovae_encode_wav_patches(&key.path,pad_side)?;
+        if let Some(dp) = disk_path.as_ref() {
+            write_latent_disk_cache(dp, &stats, &patches);
+        }
         if let Ok(mut cache)=self.conditioning_audio_cache.lock() {
             cache.retain(|entry| !(entry.key.path==key.path && entry.key.pad_side==key.pad_side));
             cache.push(AudioConditioningCacheEntry{key,stats:stats.clone(),patches:patches.clone()});
@@ -679,10 +992,18 @@ impl Runtime {
         Ok((stats,patches))
     }
 
-    /// Pre-encode a local reference while the user is still preparing text.
-    /// The HTTP/demo layer calls this after model load and reference selection.
+    /// Pre-encode a local reference AND pre-compute its BaseLM + ResidualLM KV prefix
+    /// snapshot while the user is still preparing text, so even the very first Speak
+    /// starts with 0 ms voice conditioning overhead.
     pub fn warm_reference_wav(&self,path:&Path)->Result<(AudioEncodeStats,usize)> {
         let (stats,patches)=self.audiovae_encode_wav_patches_cached(path,AudioPadSide::Right)?;
+        if self.speech_inference_ready && !patches.is_empty() {
+            let mut ref_positions = Vec::with_capacity(patches.len() + 2);
+            ref_positions.push(PrefixPosition::Text(conditioning::REF_AUDIO_START_TOKEN));
+            ref_positions.extend(patches.iter().cloned().map(PrefixPosition::Audio));
+            ref_positions.push(PrefixPosition::Text(conditioning::REF_AUDIO_END_TOKEN));
+            self.ensure_reference_kv_prefix(&ref_positions)?;
+        }
         Ok((stats,patches.len()))
     }
 
@@ -713,7 +1034,21 @@ impl Runtime {
     }
 
     fn advance_generated_patch_gpu_only(&self,patch:&[f32])->Result<()> {
-        let acoustic=self.acoustic.as_ref().context("--acoustic is required for generation")?;let mut base_guard=self.baselm.lock().unwrap();let mut residual_guard=self.acoustic_engine.lock().unwrap();let mut local_guard=self.local_engine.lock().unwrap();let base=base_guard.as_mut().context("BaseLM unavailable")?;let residual=residual_guard.as_mut().context("ResidualLM unavailable")?;let local=local_guard.as_mut().context("LocEnc unavailable")?;local.encode_patch_gpu_only(&self.gpu,acoustic,&base.config,patch)?;let _=base.decode_embedding_from_gpu_only(&self.gpu,&self.base,local.locenc_output_buffer())?;let _=residual.step_from_gpu_base_and_embedding_gpu_only(&self.gpu,acoustic,base.output_buffer(),local.locenc_output_buffer())?;Ok(())
+        let acoustic=self.acoustic.as_ref().context("--acoustic is required for generation")?;
+        let mut base_guard=self.baselm.lock().unwrap();
+        let mut residual_guard=self.acoustic_engine.lock().unwrap();
+        let mut local_guard=self.local_engine.lock().unwrap();
+        let base=base_guard.as_mut().context("BaseLM unavailable")?;
+        let residual=residual_guard.as_mut().context("ResidualLM unavailable")?;
+        let local=local_guard.as_mut().context("LocEnc unavailable")?;
+        let cmd=base.prefill_command_buffer();
+        self.gpu.begin_one_time(cmd)?;
+        let upload_staging=local.record_encode_patch_in(&self.gpu,acoustic,&base.config,patch,cmd)?;
+        let _=base.record_embedding_from_gpu_only_in(&self.gpu,&self.base,local.locenc_output_buffer(),cmd)?;
+        let _=residual.record_step_from_gpu_base_and_embedding_in(&self.gpu,acoustic,base.output_buffer(),local.locenc_output_buffer(),cmd)?;
+        self.gpu.submit_and_wait(cmd)?;
+        drop(upload_staging);
+        Ok(())
     }
 
     /// Complete VoxCPM2 autoregressive TTS. Non-streaming synthesis decodes the full

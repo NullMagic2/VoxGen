@@ -41,6 +41,16 @@ float load_weight(uint weight_offset, uint dtype, uint row, uint col) {
     if (dtype == 1u) {
         return load_f16(weight_offset + (row * pc.cols + col) * 2u);
     }
+    if (dtype == 2u) {
+        uint blocks_per_row = pc.cols / 32u;
+        uint block = row * blocks_per_row + (col >> 5u);
+        uint base = weight_offset + block * 18u;
+        float d = load_f16(base);
+        uint local = col & 31u;
+        uint b = load_u8(base + 2u + (local & 15u));
+        uint nib = local < 16u ? (b & 15u) : (b >> 4u);
+        return d * float(int(nib) - 8);
+    }
     uint blocks_per_row = pc.cols / 32u;
     uint block = row * blocks_per_row + col / 32u;
     uint base = weight_offset + block * 34u;

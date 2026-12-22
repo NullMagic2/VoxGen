@@ -47,6 +47,10 @@ pub struct AudioVaeConfig {
 
 impl AudioVaeConfig {
     pub fn from_gguf(s: &GgufSummary) -> Result<Self> {
+        Self::from_gguf_with_options(s, false)
+    }
+
+    pub fn from_gguf_with_options(s: &GgufSummary, skip_encoder: bool) -> Result<Self> {
         let version = s.metadata_f32("voxcpm.model_version")?;
         if (version - 2.0).abs() > 0.01 { bail!("AudioVAE V2 requires VoxCPM2 acoustic model_version=2.0, got {version}"); }
         let encoder_dim = s.metadata_u32("voxcpm.audiovae.encoder_dim")?;
@@ -74,32 +78,34 @@ impl AudioVaeConfig {
             sr_bin_boundaries: SR_BINS.to_vec(), decoder_sr_bucket, cond_type,
             depthwise: true,
         };
-        cfg.validate_tensors(s)?;
+        cfg.validate_tensors(s, skip_encoder)?;
         Ok(cfg)
     }
 
-    fn validate_tensors(&self, s: &GgufSummary) -> Result<()> {
-        // Encoder first convolution.
-        require_conv(s, "audio_vae.encoder.block.0", 1, 128, 7, 1, false)?;
-        let mut c = self.encoder_dim;
-        for (stage, &stride) in ENCODER_RATES.iter().enumerate() {
-            let block = stage + 1;
-            for (ri, dilation) in [1u32, 3, 9].into_iter().enumerate() {
-                let p = format!("audio_vae.encoder.block.{block}.block.{ri}.block");
-                require_alpha(s, &format!("{p}.0.alpha"), c)?;
-                require_conv(s, &format!("{p}.1"), c, c, 7, c, false)?;
-                // Dilation is encoded by execution, not tensor geometry.
-                let _ = dilation;
-                require_alpha(s, &format!("{p}.2.alpha"), c)?;
-                require_conv(s, &format!("{p}.3"), c, c, 1, 1, false)?;
+    fn validate_tensors(&self, s: &GgufSummary, skip_encoder: bool) -> Result<()> {
+        if !skip_encoder {
+            // Encoder first convolution.
+            require_conv(s, "audio_vae.encoder.block.0", 1, 128, 7, 1, false)?;
+            let mut c = self.encoder_dim;
+            for (stage, &stride) in ENCODER_RATES.iter().enumerate() {
+                let block = stage + 1;
+                for (ri, dilation) in [1u32, 3, 9].into_iter().enumerate() {
+                    let p = format!("audio_vae.encoder.block.{block}.block.{ri}.block");
+                    require_alpha(s, &format!("{p}.0.alpha"), c)?;
+                    require_conv(s, &format!("{p}.1"), c, c, 7, c, false)?;
+                    // Dilation is encoded by execution, not tensor geometry.
+                    let _ = dilation;
+                    require_alpha(s, &format!("{p}.2.alpha"), c)?;
+                    require_conv(s, &format!("{p}.3"), c, c, 1, 1, false)?;
+                }
+                require_alpha(s, &format!("audio_vae.encoder.block.{block}.block.3.alpha"), c)?;
+                require_conv(s, &format!("audio_vae.encoder.block.{block}.block.4"), c, c * 2, stride * 2, 1, false)?;
+                c *= 2;
             }
-            require_alpha(s, &format!("audio_vae.encoder.block.{block}.block.3.alpha"), c)?;
-            require_conv(s, &format!("audio_vae.encoder.block.{block}.block.4"), c, c * 2, stride * 2, 1, false)?;
-            c *= 2;
+            require_conv(s, "audio_vae.encoder.fc_mu", c, self.latent_dim, 3, 1, false)?;
+            // fc_logvar is part of the checkpoint although inference uses mu only; validate it so malformed VAE files fail early.
+            require_conv(s, "audio_vae.encoder.fc_logvar", c, self.latent_dim, 3, 1, false)?;
         }
-        require_conv(s, "audio_vae.encoder.fc_mu", c, self.latent_dim, 3, 1, false)?;
-        // fc_logvar is part of the checkpoint although inference uses mu only; validate it so malformed VAE files fail early.
-        require_conv(s, "audio_vae.encoder.fc_logvar", c, self.latent_dim, 3, 1, false)?;
 
         // Depthwise decoder stem.
         require_conv(s, "audio_vae.decoder.model.0", self.latent_dim, self.latent_dim, 7, self.latent_dim, false)?;
@@ -255,21 +261,38 @@ fn pipe3(g:&VulkanContext,spv:&[u8],pc:u32,a:&GpuBuffer,b:&GpuBuffer,c:&GpuBuffe
 #[derive(Clone,Copy,PartialEq,Eq)] enum Buf { A, B }
 impl Buf { fn other(self)->Self{if self==Self::A{Self::B}else{Self::A}} }
 
-pub struct AudioVaeEngine { pub config: AudioVaeConfig, scratch: Option<Scratch>, command_buffer: vk::CommandBuffer }
+pub struct AudioVaeEngine { pub config: AudioVaeConfig, pub encoder_loaded: bool, scratch: Option<Scratch>, command_buffer: vk::CommandBuffer }
 
 impl AudioVaeEngine {
     pub fn new(gpu:&VulkanContext, acoustic:&GgufSummary)->Result<Self>{
-        let config=AudioVaeConfig::from_gguf(acoustic)?;
+        Self::new_with_options(gpu, acoustic, false)
+    }
+    pub fn new_with_options(gpu:&VulkanContext, acoustic:&GgufSummary, skip_encoder: bool)->Result<Self>{
+        let config=AudioVaeConfig::from_gguf_with_options(acoustic, skip_encoder)?;
         let command_buffer=gpu.allocate_primary_command_buffer()?;
-        Ok(Self{config,scratch:None,command_buffer})
+        Ok(Self{config, encoder_loaded: !skip_encoder, scratch:None, command_buffer})
     }
     pub fn scratch_bytes(&self)->u64{self.scratch.as_ref().map(Scratch::bytes).unwrap_or(0)}
     fn ensure_scratch(&mut self,gpu:&VulkanContext,model:&GpuBuffer,elements:usize)->Result<()> {
         if self.scratch.as_ref().map(|s|s.capacity_elements>=elements).unwrap_or(false){return Ok(());}
-        // Grow geometrically to avoid rebuilding descriptor/pipeline state for small length changes.
-        let cap=elements.checked_next_power_of_two().context("AudioVAE scratch capacity overflow")?;
-        self.scratch=Some(Scratch::new(gpu,model,cap)?);
+        // Round up to a 2 MiB (524,288 f32 elements) boundary instead of next_power_of_two()
+        // so AudioVAE scratch never wastes 50-100+ MiB of VRAM on power-of-two rounding.
+        const GRANULARITY: usize = 524_288;
+        let cap = elements
+            .checked_add(GRANULARITY - 1)
+            .context("AudioVAE scratch capacity overflow")?
+            / GRANULARITY
+            * GRANULARITY;
+        self.scratch=Some(Scratch::new(gpu,model,cap.max(GRANULARITY))?);
         Ok(())
+    }
+    /// Release oversized scratch buffers (> 80 MiB total across a/b/c) after a one-off
+    /// long encode or non-streaming decode so steady-state VRAM stays lean.
+    pub fn trim_oversized_scratch(&mut self) {
+        const STEADY_STATE_MAX_BYTES: u64 = 80 * 1024 * 1024;
+        if self.scratch_bytes() > STEADY_STATE_MAX_BYTES {
+            self.scratch = None;
+        }
     }
 
     pub fn encode_wav(&mut self,gpu:&VulkanContext,model:&GpuBuffer,acoustic:&GgufSummary,path:&Path,pad_side:AudioPadSide)->Result<(AudioEncodeStats,Vec<f32>)>{
@@ -300,6 +323,9 @@ impl AudioVaeEngine {
     }
 
     fn encode_samples(&mut self,gpu:&VulkanContext,model:&GpuBuffer,s:&GgufSummary,samples:&[f32])->Result<Vec<f32>>{
+        if !self.encoder_loaded {
+            bail!("AudioVAE encoder is not loaded (--skip-vae-encoder); pre-encode the reference WAV into the latent disk cache or start without --skip-vae-encoder");
+        }
         if samples.len()%self.config.encoder_hop as usize!=0{bail!("AudioVAE encoder input must be aligned to {} samples",self.config.encoder_hop);}
         let max_elements=encoder_max_elements(samples.len(),self.config.encoder_dim as usize);
         if max_elements > u32::MAX as usize { bail!("AudioVAE encoder activation exceeds the current 32-bit shader index range"); }
@@ -339,6 +365,7 @@ impl AudioVaeEngine {
         let count=self.config.latent_dim as usize*len as usize;
         let out=gpu.submit_and_read_f32(cmd,buffer(sc,cur),count)?;
         drop(upload_staging);
+        self.trim_oversized_scratch();
         if out.iter().any(|x|!x.is_finite()){bail!("AudioVAE encoder produced NaN/inf");}
         Ok(out)
     }
@@ -396,9 +423,11 @@ impl AudioVaeEngine {
         record_tanh(gpu,cmd,sc,cur,len)?;
         let wave=gpu.submit_and_read_f32(cmd,buffer(sc,cur),len as usize)?;
         drop(upload_staging);
+        let scratch_now = self.scratch_bytes();
+        self.trim_oversized_scratch();
         if wave.iter().any(|x|!x.is_finite()){bail!("AudioVAE decoder produced NaN/inf");}
         let(checksum,l2)=stats(&wave); let peak=wave.iter().fold(0f32,|m,&v|m.max(v.abs()));
-        let result=AudioDecodeStats{latent_frames:frames,latent_patches:frames/self.config.patch_size as usize,output_samples:wave.len(),output_sample_rate:self.config.out_sample_rate,duration_seconds:wave.len() as f64/self.config.out_sample_rate as f64,checksum,l2,peak,decode_ms:t0.elapsed().as_secs_f64()*1000.0,scratch_bytes:self.scratch_bytes()};
+        let result=AudioDecodeStats{latent_frames:frames,latent_patches:frames/self.config.patch_size as usize,output_samples:wave.len(),output_sample_rate:self.config.out_sample_rate,duration_seconds:wave.len() as f64/self.config.out_sample_rate as f64,checksum,l2,peak,decode_ms:t0.elapsed().as_secs_f64()*1000.0,scratch_bytes:scratch_now};
         Ok((result,wave))
     }
 }

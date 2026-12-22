@@ -46,6 +46,8 @@ const Q_DIM: u32 = LOCAL_Q_HEADS * HEAD_DIM; // 2048
 const KV_DIM: u32 = LOCAL_KV_HEADS * HEAD_DIM; // 256
 const LOCENC_TOKENS: u32 = 1 + PATCH_SIZE; // CLS + four latent tokens
 const LOCDIT_TOKENS: u32 = 2 + 1 + PATCH_SIZE + PATCH_SIZE; // mu1+mu2+time+cond+x
+const MAX_LOCAL_TOKENS: u32 = LOCDIT_TOKENS * 2; // batched positive+negative CFG (22 tokens)
+const SEQ_TOKEN_TILE: u32 = 22;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct LocalConfig {
@@ -170,7 +172,8 @@ fn validate_local_layers(s: &GgufSummary, prefix: &str, layers: u32) -> Result<(
 
 fn require_matrix(t: &TensorInfo, cols: u32, rows: u32) -> Result<()> {
     if t.dims != [cols as u64, rows as u64] { bail!("{} has dimensions {:?}, expected [{cols}, {rows}]", t.name, t.dims); }
-    if t.ggml_type != GgmlType::F16 { bail!("{} is {}, expected F16 acoustic weight", t.name, t.ggml_type.name()); }
+    if !matches!(t.ggml_type, GgmlType::F16 | GgmlType::Q8_0) { bail!("{} is {}, expected F16 or Q8_0 acoustic weight", t.name, t.ggml_type.name()); }
+    if t.ggml_type == GgmlType::Q8_0 && cols % 32 != 0 { bail!("Q8_0 local matrix {} has cols {cols}, not divisible by 32", t.name); }
     Ok(())
 }
 fn require_vector(t: &TensorInfo, n: u32, f32_required: bool) -> Result<()> {
@@ -187,17 +190,17 @@ struct SeqRmsPush { weight_offset:u32,n:u32,tokens:u32,input_stride:u32,output_s
 #[repr(C)] #[derive(Clone, Copy, Pod, Zeroable)]
 struct SeqResidualRmsPush { weight_offset:u32,n:u32,tokens:u32,hidden_stride:u32,branch_stride:u32,output_stride:u32,hidden_base:u32,branch_base:u32,output_base:u32,eps:f32,scale:f32 }
 #[repr(C)] #[derive(Clone, Copy, Pod, Zeroable)]
-struct SeqQkvPush { q_weight_offset:u32,k_weight_offset:u32,v_weight_offset:u32,q_rows:u32,kv_rows:u32,cols:u32,tokens:u32,input_stride:u32,q_stride:u32,kv_stride:u32,input_base:u32 }
+struct SeqQkvPush { q_weight_offset:u32,k_weight_offset:u32,v_weight_offset:u32,q_rows:u32,kv_rows:u32,cols:u32,tokens:u32,input_stride:u32,q_stride:u32,kv_stride:u32,input_base:u32,q_dtype:u32,k_dtype:u32,v_dtype:u32 }
 #[repr(C)] #[derive(Clone, Copy, Pod, Zeroable)]
-struct SeqSwigluPush { gate_weight_offset:u32,up_weight_offset:u32,rows:u32,cols:u32,tokens:u32,input_stride:u32,output_stride:u32,input_base:u32,output_base:u32 }
+struct SeqSwigluPush { gate_weight_offset:u32,up_weight_offset:u32,rows:u32,cols:u32,tokens:u32,input_stride:u32,output_stride:u32,input_base:u32,output_base:u32,dtype:u32 }
 #[repr(C)] #[derive(Clone, Copy, Pod, Zeroable)]
-struct SeqRopePush { factor_offset:u32,tokens:u32,q_heads:u32,kv_heads:u32,head_dim:u32,q_stride:u32,k_stride:u32,rope_theta:f32,scaling_factor:f32 }
+struct SeqRopePush { factor_offset:u32,tokens:u32,seq_len:u32,q_heads:u32,kv_heads:u32,head_dim:u32,q_stride:u32,k_stride:u32,rope_theta:f32,scaling_factor:f32 }
 #[repr(C)] #[derive(Clone, Copy, Pod, Zeroable)]
-struct DenseScoresPush { tokens:u32,q_heads:u32,kv_heads:u32,head_dim:u32,q_stride:u32,k_stride:u32,score_stride:u32 }
+struct DenseScoresPush { tokens:u32,total_tokens:u32,q_heads:u32,kv_heads:u32,head_dim:u32,q_stride:u32,k_stride:u32,score_stride:u32 }
 #[repr(C)] #[derive(Clone, Copy, Pod, Zeroable)]
-struct DenseSoftmaxPush { tokens:u32,q_heads:u32,score_stride:u32 }
+struct DenseSoftmaxPush { tokens:u32,total_tokens:u32,q_heads:u32,score_stride:u32 }
 #[repr(C)] #[derive(Clone, Copy, Pod, Zeroable)]
-struct DenseValuesPush { tokens:u32,q_heads:u32,kv_heads:u32,head_dim:u32,out_stride:u32,v_stride:u32,score_stride:u32 }
+struct DenseValuesPush { tokens:u32,total_tokens:u32,q_heads:u32,kv_heads:u32,head_dim:u32,out_stride:u32,v_stride:u32,score_stride:u32 }
 #[repr(C)] #[derive(Clone, Copy, Pod, Zeroable)]
 struct NPush { n:u32 }
 #[repr(C)] #[derive(Clone, Copy, Pod, Zeroable)]
@@ -221,6 +224,7 @@ struct TransformerPipes {
 struct LocalPipes {
     locenc_in: ComputePipeline, pack_locenc: ComputePipeline, enc_to_lm: ComputePipeline,
     locdit_in: ComputePipeline, locdit_cond: ComputePipeline, locdit_out: ComputePipeline,
+    locdit_out_pos: ComputePipeline, locdit_out_neg: ComputePipeline,
     time1: ComputePipeline, time2: ComputePipeline, dt1: ComputePipeline, dt2: ComputePipeline,
     time_sin: ComputePipeline, dt_sin: ComputePipeline, time_silu: ComputePipeline, dt_silu: ComputePipeline, time_add: ComputePipeline,
     lm_to_dit: ComputePipeline, res_to_dit: ComputePipeline, pack_locdit: ComputePipeline,
@@ -295,16 +299,18 @@ impl LocalEngine {
         let b=|n:u32|gpu.create_buffer(n as u64*4,storage,mem);
         let patch_in=b(PATCH_SIZE*FEAT_DIM)?; let cond_in=b(PATCH_SIZE*FEAT_DIM)?;
         let patch_proj=b(PATCH_SIZE*LOCAL_HIDDEN)?; let cond_proj=b(PATCH_SIZE*LOCAL_HIDDEN)?;
-        let hidden=b(LOCDIT_TOKENS*LOCAL_HIDDEN)?; let norm=b(LOCDIT_TOKENS*LOCAL_HIDDEN)?;
-        let q=b(LOCDIT_TOKENS*Q_DIM)?; let k=b(LOCDIT_TOKENS*KV_DIM)?; let v=b(LOCDIT_TOKENS*KV_DIM)?;
-        let attention=b(LOCDIT_TOKENS*Q_DIM)?; let gate=b(LOCDIT_TOKENS*LOCAL_FFN)?; let up=b(LOCDIT_TOKENS*LOCAL_FFN)?;
-        let branch=b(LOCDIT_TOKENS*LOCAL_HIDDEN)?; let scores=b(LOCDIT_TOKENS*LOCAL_Q_HEADS*LOCDIT_TOKENS)?;
+        let hidden=b(MAX_LOCAL_TOKENS*LOCAL_HIDDEN)?; let norm=b(MAX_LOCAL_TOKENS*LOCAL_HIDDEN)?;
+        let q=b(MAX_LOCAL_TOKENS*Q_DIM)?; let k=b(MAX_LOCAL_TOKENS*KV_DIM)?; let v=b(MAX_LOCAL_TOKENS*KV_DIM)?;
+        let attention=b(MAX_LOCAL_TOKENS*Q_DIM)?; let gate=b(MAX_LOCAL_TOKENS*LOCAL_FFN)?; let up=b(MAX_LOCAL_TOKENS*LOCAL_FFN)?;
+        let branch=b(MAX_LOCAL_TOKENS*LOCAL_HIDDEN)?; let scores=b(MAX_LOCAL_TOKENS*LOCAL_Q_HEADS*LOCDIT_TOKENS)?;
         let locenc_lm=b(2048)?; let mu1=b(LOCAL_HIDDEN)?; let mu2=b(LOCAL_HIDDEN)?;
         let time_sin=b(LOCAL_HIDDEN)?; let dt_sin=b(LOCAL_HIDDEN)?; let time_tmp=b(LOCAL_HIDDEN)?; let dt_tmp=b(LOCAL_HIDDEN)?;
         let time_vec=b(LOCAL_HIDDEN)?; let dt_vec=b(LOCAL_HIDDEN)?; let out_patch=b(PATCH_SIZE*FEAT_DIM)?; let cfm_positive=b(PATCH_SIZE*FEAT_DIM)?; let cfm_negative=b(PATCH_SIZE*FEAT_DIM)?;
 
+        let has_q8_acoustic = acoustic.tensors.iter().any(|t| t.ggml_type == GgmlType::Q8_0);
+        let use_coopmat = gpu.xtx_coopmat_enabled() && !has_q8_acoustic;
         let seq = |input:&GpuBuffer, output:&GpuBuffer| -> Result<ComputePipeline> {
-            if gpu.xtx_coopmat_enabled() {
+            if use_coopmat {
                 let p=gpu.create_compute_pipeline(SEQ_LINEAR_COOPMAT_XTX7900_SPV,3,std::mem::size_of::<SeqLinearPush>() as u32)?;
                 p.bind_buffers(&[acoustic_model,input,output]);
                 Ok(p)
@@ -319,6 +325,7 @@ impl LocalEngine {
         let pack_locenc=gpu.create_compute_pipeline(PACK_LOCENC_SPV,3,std::mem::size_of::<PackLocEncPush>() as u32)?; pack_locenc.bind_buffers(&[acoustic_model,&patch_proj,&hidden]);
         let enc_to_lm=seq(&norm,&locenc_lm)?;
         let locdit_in=seq(&patch_in,&patch_proj)?; let locdit_cond=seq(&cond_in,&cond_proj)?; let locdit_out=seq(&norm,&out_patch)?;
+        let locdit_out_pos=seq(&norm,&cfm_positive)?; let locdit_out_neg=seq(&norm,&cfm_negative)?;
         let time1=seq(&time_sin,&time_tmp)?; let time2=seq(&time_tmp,&time_vec)?; let dt1=seq(&dt_sin,&dt_tmp)?; let dt2=seq(&dt_tmp,&dt_vec)?;
         let time_sin_p=gpu.create_compute_pipeline(TIME_SIN_SPV,1,std::mem::size_of::<TimePush>() as u32)?; time_sin_p.bind_buffers(&[&time_sin]);
         let dt_sin_p=gpu.create_compute_pipeline(TIME_SIN_SPV,1,std::mem::size_of::<TimePush>() as u32)?; dt_sin_p.bind_buffers(&[&dt_sin]);
@@ -333,8 +340,8 @@ impl LocalEngine {
         let residual_rms={let p=gpu.create_compute_pipeline(gpu.select_spirv(SEQ_RESIDUAL_RMS_SPV,SEQ_RESIDUAL_RMS_XTX7900_SPV),4,std::mem::size_of::<SeqResidualRmsPush>() as u32)?;p.bind_buffers(&[acoustic_model,&hidden,&branch,&norm]);p};
         let swiglu={let p=gpu.create_compute_pipeline(gpu.select_spirv(SEQ_SWIGLU_SPV,SEQ_SWIGLU_XTX7900_SPV),3,std::mem::size_of::<SeqSwigluPush>() as u32)?;p.bind_buffers(&[acoustic_model,&norm,&gate]);p};
         let qkv={let p=gpu.create_compute_pipeline(gpu.select_spirv(SEQ_QKV_SPV,SEQ_QKV_XTX7900_SPV),5,std::mem::size_of::<SeqQkvPush>() as u32)?;p.bind_buffers(&[acoustic_model,&norm,&q,&k,&v]);p};
-        let use_fused_swiglu=!gpu.xtx_coopmat_enabled();
-        let use_fused_qkv=!gpu.xtx_coopmat_enabled();
+        let use_fused_swiglu=!use_coopmat;
+        let use_fused_qkv=!use_coopmat;
         let tr=TransformerPipes{
             rms_attn:rms()?,residual_rms,
             q:seq(&norm,&q)?,k:seq(&norm,&k)?,v:seq(&norm,&v)?,qkv,attn_out:seq(&attention,&branch)?,
@@ -348,7 +355,7 @@ impl LocalEngine {
         let factor_name=if base.rope_scaling_type=="longrope" && base.context_length>base.rope_original_context_length {"rope_factors_long.weight"} else {"rope_factors_short.weight"};
         let rope_factor_offset=tensor_offset(base_summary.tensor(factor_name)?)?;
         Ok(Self{config,patch_in,cond_in,patch_proj,cond_proj,hidden,norm,q,k,v,attention,gate,up,branch,scores,locenc_lm,mu1,mu2,time_sin,dt_sin,time_tmp,dt_tmp,time_vec,dt_vec,out_patch,cfm_positive,cfm_negative,
-            pipes:LocalPipes{locenc_in,pack_locenc,enc_to_lm,locdit_in,locdit_cond,locdit_out,time1,time2,dt1,dt2,time_sin:time_sin_p,dt_sin:dt_sin_p,time_silu,dt_silu,time_add,lm_to_dit,res_to_dit,pack_locdit,cfm_noise,cfm_cfg_euler,tr},
+            pipes:LocalPipes{locenc_in,pack_locenc,enc_to_lm,locdit_in,locdit_cond,locdit_out,locdit_out_pos,locdit_out_neg,time1,time2,dt1,dt2,time_sin:time_sin_p,dt_sin:dt_sin_p,time_silu,dt_silu,time_add,lm_to_dit,res_to_dit,pack_locdit,cfm_noise,cfm_cfg_euler,tr},
             command_buffer:gpu.allocate_primary_command_buffer()?,rope_factor_offset,rope_scaling_factor:base.rope_scaling_factor(),use_fused_swiglu,use_fused_qkv})
     }
 
@@ -361,6 +368,19 @@ impl LocalEngine {
         let local=gpu.read_f32(&self.norm,LOCAL_HIDDEN as usize)?;let lm=gpu.read_f32(&self.locenc_lm,2048)?;let(a,b)=stats(&local);let(c,d)=stats(&lm);Ok(LocEncResult{elapsed_ms,local_checksum:a,local_l2:b,lm_embedding_checksum:c,lm_embedding_l2:d})
     }
     pub fn encode_patch_gpu_only(&mut self,gpu:&VulkanContext,acoustic:&GgufSummary,base:&BaseLmConfig,patch:&[f32])->Result<f64>{check_patch(patch,"LocEnc patch")?;let t=Instant::now();gpu.begin_one_time(self.command_buffer)?;let upload_staging=gpu.record_upload_f32(self.command_buffer,&self.patch_in,patch)?;self.record_locenc_body(gpu,acoustic,base)?;gpu.submit_and_wait(self.command_buffer)?;drop(upload_staging);Ok(t.elapsed().as_secs_f64()*1000.0)}
+
+    pub(crate) fn record_encode_patch_in(&mut self,gpu:&VulkanContext,acoustic:&GgufSummary,base:&BaseLmConfig,patch:&[f32],cmd:vk::CommandBuffer)->Result<GpuBuffer>{
+        check_patch(patch,"LocEnc patch")?;
+        let old_cmd=self.command_buffer;
+        self.command_buffer=cmd;
+        let res=(||->Result<GpuBuffer>{
+            let upload_staging=gpu.record_upload_f32(cmd,&self.patch_in,patch)?;
+            self.record_locenc_body(gpu,acoustic,base)?;
+            Ok(upload_staging)
+        })();
+        self.command_buffer=old_cmd;
+        res
+    }
 
     pub fn locdit_from_cpu_mu(&mut self,gpu:&VulkanContext,acoustic:&GgufSummary,base:&BaseLmConfig,x:&[f32],cond:&[f32],mu:&[f32],t:f32,dt:f32)->Result<LocDitResult>{
         check_patch(x,"LocDiT x")?;check_patch(cond,"LocDiT cond")?;check_time(t,dt)?;if mu.len()!=2048{bail!("LocDiT mu requires 2048 floats (two 1024-D tokens), got {}",mu.len())}if let Some((i,v))=mu.iter().copied().enumerate().find(|(_,v)|!v.is_finite()){bail!("LocDiT mu contains non-finite value at index {i}: {v}")}gpu.upload_f32(&self.patch_in,x)?;gpu.upload_f32(&self.cond_in,cond)?;gpu.upload_f32(&self.mu1,&mu[..1024])?;gpu.upload_f32(&self.mu2,&mu[1024..])?;let st=Instant::now();self.record_locdit(gpu,acoustic,base,t,dt,false)?;gpu.submit_and_wait(self.command_buffer)?;let elapsed_ms=st.elapsed().as_secs_f64()*1000.0;let out=gpu.read_f32(&self.out_patch,(PATCH_SIZE*FEAT_DIM)as usize)?;let(a,b)=stats(&out);Ok(LocDitResult{elapsed_ms,t,dt,output_checksum:a,output_l2:b})
@@ -406,25 +426,26 @@ impl LocalEngine {
         let span=cfm_time_span(options.n_timesteps,options.sway_sampling_coef)?;
         let zero_init_steps=if options.use_cfg_zero_star { std::cmp::max(1,((span.len() as f32)*0.04).floor() as u32) } else { 0 };
         let mut estimator_calls=0u32;
-        // On non-XTX GPUs (e.g. integrated RADV Phoenix), keep each Vulkan submission
-        // short (1 CFM Euler step per submit) so Linux amdgpu's GPU hang watchdog never
-        // triggers VK_ERROR_DEVICE_LOST mid-synthesis. Xtx7900 retains single-submit.
-        let split_every = if gpu.mode == crate::vulkan::ExecutionMode::Xtx7900 { usize::MAX } else { 1usize };
+        // On non-XTX GPUs (e.g. integrated RADV Phoenix), submit 2 CFM Euler steps per
+        // batch to cut CPU/driver wait overhead while keeping each submission well below
+        // Linux amdgpu's GPU hang watchdog. Xtx7900 retains single-submit.
+        let split_every = if gpu.mode == crate::vulkan::ExecutionMode::Xtx7900 { usize::MAX } else { 2usize };
         let mut steps_in_batch = 0usize;
         for step in 1..span.len() {
             if step as u32 <= zero_init_steps { continue; }
             let t=span[step-1];let dt=t-span[step];
             // UnifiedCFM mean_mode=false: estimator delta-time input is always zero.
             self.record_locdit_common(gpu,a,t,0.0)?;
-            self.record_locdit_body(gpu,a,base,false)?;gpu.compute_to_transfer_rw_barrier(self.command_buffer);
-            unsafe{gpu.device.cmd_copy_buffer(self.command_buffer,self.out_patch.buffer,self.cfm_positive.buffer,&[vk::BufferCopy{src_offset:0,dst_offset:0,size:(PATCH_SIZE*FEAT_DIM)as u64*4}]);}
-            // The unconditional CFG pass consumes zero mu tokens directly in pack_locdit;
-            // avoid two device-buffer fills on every estimator pair. The barrier is still
-            // required because the positive-copy reads out_patch before we overwrite it.
-            gpu.transfer_to_compute_barrier(self.command_buffer);
-            self.record_locdit_body(gpu,a,base,true)?;gpu.compute_to_transfer_barrier(self.command_buffer);
-            unsafe{gpu.device.cmd_copy_buffer(self.command_buffer,self.out_patch.buffer,self.cfm_negative.buffer,&[vk::BufferCopy{src_offset:0,dst_offset:0,size:(PATCH_SIZE*FEAT_DIM)as u64*4}]);}
-            gpu.transfer_to_compute_barrier(self.command_buffer);
+            if !gpu.xtx_coopmat_enabled() {
+                self.record_locdit_batched_cfg(gpu,a,base)?;
+            } else {
+                self.record_locdit_body(gpu,a,base,false)?;gpu.compute_to_transfer_rw_barrier(self.command_buffer);
+                unsafe{gpu.device.cmd_copy_buffer(self.command_buffer,self.out_patch.buffer,self.cfm_positive.buffer,&[vk::BufferCopy{src_offset:0,dst_offset:0,size:(PATCH_SIZE*FEAT_DIM)as u64*4}]);}
+                gpu.transfer_to_compute_barrier(self.command_buffer);
+                self.record_locdit_body(gpu,a,base,true)?;gpu.compute_to_transfer_barrier(self.command_buffer);
+                unsafe{gpu.device.cmd_copy_buffer(self.command_buffer,self.out_patch.buffer,self.cfm_negative.buffer,&[vk::BufferCopy{src_offset:0,dst_offset:0,size:(PATCH_SIZE*FEAT_DIM)as u64*4}]);}
+                gpu.transfer_to_compute_barrier(self.command_buffer);
+            }
             self.pipes.cfm_cfg_euler.bind(self.command_buffer);self.pipes.cfm_cfg_euler.push(self.command_buffer,&CfmEulerPush{n:PATCH_SIZE*FEAT_DIM,dt,cfg:options.cfg_value,use_zero_star:options.use_cfg_zero_star as u32});unsafe{gpu.device.cmd_dispatch(self.command_buffer,1,1,1)};gpu.compute_barrier(self.command_buffer);
             estimator_calls+=2;
             steps_in_batch+=1;
@@ -479,6 +500,21 @@ impl LocalEngine {
         record_linear(gpu,self.command_buffer,&self.pipes.locdit_out,a.tensor("locdit.out_proj.weight")?,Some(a.tensor("locdit.out_proj.bias")?),PATCH_SIZE,LOCAL_HIDDEN,FEAT_DIM,LOCAL_HIDDEN,FEAT_DIM,7*LOCAL_HIDDEN,0)?;Ok(())
     }
 
+    fn record_locdit_batched_cfg(&self,gpu:&VulkanContext,a:&GgufSummary,base:&BaseLmConfig)->Result<()> {
+        self.pipes.pack_locdit.bind(self.command_buffer);
+        self.pipes.pack_locdit.push(self.command_buffer,&PackLocDitPush{hidden:LOCAL_HIDDEN,patch_tokens:PATCH_SIZE,zero_mu:2});
+        unsafe{gpu.device.cmd_dispatch(self.command_buffer,div_up(MAX_LOCAL_TOKENS*LOCAL_HIDDEN,256),1,1)};
+        gpu.compute_barrier(self.command_buffer);
+        self.record_transformer_batched(gpu,a,base,"locdit",LOCAL_LAYERS,LOCDIT_TOKENS,2)?;
+        gpu.compute_barrier(self.command_buffer);
+        let out_w=a.tensor("locdit.out_proj.weight")?;
+        let out_b=Some(a.tensor("locdit.out_proj.bias")?);
+        record_linear(gpu,self.command_buffer,&self.pipes.locdit_out_pos,out_w,out_b,PATCH_SIZE,LOCAL_HIDDEN,FEAT_DIM,LOCAL_HIDDEN,FEAT_DIM,7*LOCAL_HIDDEN,0)?;
+        record_linear(gpu,self.command_buffer,&self.pipes.locdit_out_neg,out_w,out_b,PATCH_SIZE,LOCAL_HIDDEN,FEAT_DIM,LOCAL_HIDDEN,FEAT_DIM,(LOCDIT_TOKENS+7)*LOCAL_HIDDEN,0)?;
+        gpu.compute_barrier(self.command_buffer);
+        Ok(())
+    }
+
     fn record_time(&self,gpu:&VulkanContext,a:&GgufSummary,t:f32,dt:f32)->Result<()> {
         self.pipes.time_sin.bind(self.command_buffer);self.pipes.time_sin.push(self.command_buffer,&TimePush{dim:LOCAL_HIDDEN,t});unsafe{gpu.device.cmd_dispatch(self.command_buffer,4,1,1)};
         self.pipes.dt_sin.bind(self.command_buffer);self.pipes.dt_sin.push(self.command_buffer,&TimePush{dim:LOCAL_HIDDEN,t:dt});unsafe{gpu.device.cmd_dispatch(self.command_buffer,4,1,1)};gpu.compute_barrier(self.command_buffer);
@@ -492,47 +528,52 @@ impl LocalEngine {
     }
 
     fn record_transformer(&self,gpu:&VulkanContext,a:&GgufSummary,base:&BaseLmConfig,prefix:&str,layers:u32,tokens:u32)->Result<()> {
-        record_rms(gpu,self.command_buffer,&self.pipes.tr.rms_attn,a.tensor(&format!("{prefix}.blk.0.attn_norm.weight"))?,tokens,base.rms_epsilon)?;
+        self.record_transformer_batched(gpu,a,base,prefix,layers,tokens,1)
+    }
+
+    fn record_transformer_batched(&self,gpu:&VulkanContext,a:&GgufSummary,base:&BaseLmConfig,prefix:&str,layers:u32,seq_len:u32,batch:u32)->Result<()> {
+        let total_tokens=seq_len*batch;
+        record_rms(gpu,self.command_buffer,&self.pipes.tr.rms_attn,a.tensor(&format!("{prefix}.blk.0.attn_norm.weight"))?,total_tokens,base.rms_epsilon)?;
         gpu.compute_buffer_barrier(self.command_buffer,&[&self.norm]);
         for layer in 0..layers {
             let n=|s:&str|format!("{prefix}.blk.{layer}.{s}");
             if self.use_fused_qkv {
                 record_qkv(gpu,self.command_buffer,&self.pipes.tr.qkv,
-                    a.tensor(&n("attn_q.weight"))?,a.tensor(&n("attn_k.weight"))?,a.tensor(&n("attn_v.weight"))?,tokens)?;
+                    a.tensor(&n("attn_q.weight"))?,a.tensor(&n("attn_k.weight"))?,a.tensor(&n("attn_v.weight"))?,total_tokens)?;
             } else {
                 // Keep the explicit cooperative-matrix projections when that experimental
                 // XTX path is enabled; the portable fused QKV shader must not replace it.
-                record_linear(gpu,self.command_buffer,&self.pipes.tr.q,a.tensor(&n("attn_q.weight"))?,None,tokens,LOCAL_HIDDEN,Q_DIM,LOCAL_HIDDEN,Q_DIM,0,0)?;
-                record_linear(gpu,self.command_buffer,&self.pipes.tr.k,a.tensor(&n("attn_k.weight"))?,None,tokens,LOCAL_HIDDEN,KV_DIM,LOCAL_HIDDEN,KV_DIM,0,0)?;
-                record_linear(gpu,self.command_buffer,&self.pipes.tr.v,a.tensor(&n("attn_v.weight"))?,None,tokens,LOCAL_HIDDEN,KV_DIM,LOCAL_HIDDEN,KV_DIM,0,0)?;
+                record_linear(gpu,self.command_buffer,&self.pipes.tr.q,a.tensor(&n("attn_q.weight"))?,None,total_tokens,LOCAL_HIDDEN,Q_DIM,LOCAL_HIDDEN,Q_DIM,0,0)?;
+                record_linear(gpu,self.command_buffer,&self.pipes.tr.k,a.tensor(&n("attn_k.weight"))?,None,total_tokens,LOCAL_HIDDEN,KV_DIM,LOCAL_HIDDEN,KV_DIM,0,0)?;
+                record_linear(gpu,self.command_buffer,&self.pipes.tr.v,a.tensor(&n("attn_v.weight"))?,None,total_tokens,LOCAL_HIDDEN,KV_DIM,LOCAL_HIDDEN,KV_DIM,0,0)?;
             }
             gpu.compute_buffer_barrier(self.command_buffer,&[&self.q,&self.k]);
-            self.pipes.tr.rope.bind(self.command_buffer);self.pipes.tr.rope.push(self.command_buffer,&SeqRopePush{factor_offset:self.rope_factor_offset,tokens,q_heads:LOCAL_Q_HEADS,kv_heads:LOCAL_KV_HEADS,head_dim:HEAD_DIM,q_stride:Q_DIM,k_stride:KV_DIM,rope_theta:base.rope_theta,scaling_factor:self.rope_scaling_factor});unsafe{gpu.device.cmd_dispatch(self.command_buffer,LOCAL_Q_HEADS+LOCAL_KV_HEADS,tokens,1)};
+            self.pipes.tr.rope.bind(self.command_buffer);self.pipes.tr.rope.push(self.command_buffer,&SeqRopePush{factor_offset:self.rope_factor_offset,tokens:total_tokens,seq_len,q_heads:LOCAL_Q_HEADS,kv_heads:LOCAL_KV_HEADS,head_dim:HEAD_DIM,q_stride:Q_DIM,k_stride:KV_DIM,rope_theta:base.rope_theta,scaling_factor:self.rope_scaling_factor});unsafe{gpu.device.cmd_dispatch(self.command_buffer,LOCAL_Q_HEADS+LOCAL_KV_HEADS,total_tokens,1)};
             gpu.compute_buffer_barrier(self.command_buffer,&[&self.q,&self.k,&self.v]);
-            let score_span=gpu.gpu_profile_begin(self.command_buffer,"local.attn_scores");self.pipes.tr.scores.bind(self.command_buffer);self.pipes.tr.scores.push(self.command_buffer,&DenseScoresPush{tokens,q_heads:LOCAL_Q_HEADS,kv_heads:LOCAL_KV_HEADS,head_dim:HEAD_DIM,q_stride:Q_DIM,k_stride:KV_DIM,score_stride:LOCDIT_TOKENS});unsafe{gpu.device.cmd_dispatch(self.command_buffer,tokens,LOCAL_Q_HEADS,tokens)};gpu.gpu_profile_end(self.command_buffer,score_span);
+            let score_span=gpu.gpu_profile_begin(self.command_buffer,"local.attn_scores");self.pipes.tr.scores.bind(self.command_buffer);self.pipes.tr.scores.push(self.command_buffer,&DenseScoresPush{tokens:seq_len,total_tokens,q_heads:LOCAL_Q_HEADS,kv_heads:LOCAL_KV_HEADS,head_dim:HEAD_DIM,q_stride:Q_DIM,k_stride:KV_DIM,score_stride:LOCDIT_TOKENS});unsafe{gpu.device.cmd_dispatch(self.command_buffer,seq_len,LOCAL_Q_HEADS,total_tokens)};gpu.gpu_profile_end(self.command_buffer,score_span);
             gpu.compute_buffer_barrier(self.command_buffer,&[&self.scores]);
-            let softmax_span=gpu.gpu_profile_begin(self.command_buffer,"local.softmax");self.pipes.tr.softmax.bind(self.command_buffer);self.pipes.tr.softmax.push(self.command_buffer,&DenseSoftmaxPush{tokens,q_heads:LOCAL_Q_HEADS,score_stride:LOCDIT_TOKENS});unsafe{gpu.device.cmd_dispatch(self.command_buffer,LOCAL_Q_HEADS,tokens,1)};gpu.gpu_profile_end(self.command_buffer,softmax_span);
+            let softmax_span=gpu.gpu_profile_begin(self.command_buffer,"local.softmax");self.pipes.tr.softmax.bind(self.command_buffer);self.pipes.tr.softmax.push(self.command_buffer,&DenseSoftmaxPush{tokens:seq_len,total_tokens,q_heads:LOCAL_Q_HEADS,score_stride:LOCDIT_TOKENS});unsafe{gpu.device.cmd_dispatch(self.command_buffer,LOCAL_Q_HEADS,total_tokens,1)};gpu.gpu_profile_end(self.command_buffer,softmax_span);
             gpu.compute_buffer_barrier(self.command_buffer,&[&self.scores]);
-            let values_span=gpu.gpu_profile_begin(self.command_buffer,"local.attn_values");self.pipes.tr.values.bind(self.command_buffer);self.pipes.tr.values.push(self.command_buffer,&DenseValuesPush{tokens,q_heads:LOCAL_Q_HEADS,kv_heads:LOCAL_KV_HEADS,head_dim:HEAD_DIM,out_stride:Q_DIM,v_stride:KV_DIM,score_stride:LOCDIT_TOKENS});unsafe{gpu.device.cmd_dispatch(self.command_buffer,LOCAL_Q_HEADS,tokens,1)};gpu.gpu_profile_end(self.command_buffer,values_span);
+            let values_span=gpu.gpu_profile_begin(self.command_buffer,"local.attn_values");self.pipes.tr.values.bind(self.command_buffer);self.pipes.tr.values.push(self.command_buffer,&DenseValuesPush{tokens:seq_len,total_tokens,q_heads:LOCAL_Q_HEADS,kv_heads:LOCAL_KV_HEADS,head_dim:HEAD_DIM,out_stride:Q_DIM,v_stride:KV_DIM,score_stride:LOCDIT_TOKENS});unsafe{gpu.device.cmd_dispatch(self.command_buffer,LOCAL_Q_HEADS,total_tokens,1)};gpu.gpu_profile_end(self.command_buffer,values_span);
             gpu.compute_buffer_barrier(self.command_buffer,&[&self.attention]);
-            record_linear(gpu,self.command_buffer,&self.pipes.tr.attn_out,a.tensor(&n("attn_output.weight"))?,None,tokens,Q_DIM,LOCAL_HIDDEN,Q_DIM,LOCAL_HIDDEN,0,0)?;
+            record_linear(gpu,self.command_buffer,&self.pipes.tr.attn_out,a.tensor(&n("attn_output.weight"))?,None,total_tokens,Q_DIM,LOCAL_HIDDEN,Q_DIM,LOCAL_HIDDEN,0,0)?;
             gpu.compute_buffer_barrier(self.command_buffer,&[&self.branch]);
-            record_residual_rms(gpu,self.command_buffer,&self.pipes.tr.residual_rms,a.tensor(&n("ffn_norm.weight"))?,tokens,base.rms_epsilon,1.0)?;
+            record_residual_rms(gpu,self.command_buffer,&self.pipes.tr.residual_rms,a.tensor(&n("ffn_norm.weight"))?,total_tokens,base.rms_epsilon,1.0)?;
             gpu.compute_buffer_barrier(self.command_buffer,&[&self.norm]);
             if self.use_fused_swiglu {
-                record_swiglu(gpu,self.command_buffer,&self.pipes.tr.swiglu,a.tensor(&n("ffn_gate.weight"))?,a.tensor(&n("ffn_up.weight"))?,tokens,LOCAL_HIDDEN,LOCAL_FFN,LOCAL_HIDDEN,LOCAL_FFN,0,0)?;
+                record_swiglu(gpu,self.command_buffer,&self.pipes.tr.swiglu,a.tensor(&n("ffn_gate.weight"))?,a.tensor(&n("ffn_up.weight"))?,total_tokens,LOCAL_HIDDEN,LOCAL_FFN,LOCAL_HIDDEN,LOCAL_FFN,0,0)?;
                 gpu.compute_buffer_barrier(self.command_buffer,&[&self.gate]);
             } else {
-                record_linear(gpu,self.command_buffer,&self.pipes.tr.gate,a.tensor(&n("ffn_gate.weight"))?,None,tokens,LOCAL_HIDDEN,LOCAL_FFN,LOCAL_HIDDEN,LOCAL_FFN,0,0)?;
-                record_linear(gpu,self.command_buffer,&self.pipes.tr.up,a.tensor(&n("ffn_up.weight"))?,None,tokens,LOCAL_HIDDEN,LOCAL_FFN,LOCAL_HIDDEN,LOCAL_FFN,0,0)?;
+                record_linear(gpu,self.command_buffer,&self.pipes.tr.gate,a.tensor(&n("ffn_gate.weight"))?,None,total_tokens,LOCAL_HIDDEN,LOCAL_FFN,LOCAL_HIDDEN,LOCAL_FFN,0,0)?;
+                record_linear(gpu,self.command_buffer,&self.pipes.tr.up,a.tensor(&n("ffn_up.weight"))?,None,total_tokens,LOCAL_HIDDEN,LOCAL_FFN,LOCAL_HIDDEN,LOCAL_FFN,0,0)?;
                 gpu.compute_buffer_barrier(self.command_buffer,&[&self.gate,&self.up]);
-                self.pipes.tr.silu_mul.bind(self.command_buffer);self.pipes.tr.silu_mul.push(self.command_buffer,&NPush{n:tokens*LOCAL_FFN});unsafe{gpu.device.cmd_dispatch(self.command_buffer,div_up(tokens*LOCAL_FFN,256),1,1)};
+                self.pipes.tr.silu_mul.bind(self.command_buffer);self.pipes.tr.silu_mul.push(self.command_buffer,&NPush{n:total_tokens*LOCAL_FFN});unsafe{gpu.device.cmd_dispatch(self.command_buffer,div_up(total_tokens*LOCAL_FFN,256),1,1)};
                 gpu.compute_buffer_barrier(self.command_buffer,&[&self.gate]);
             }
-            record_linear(gpu,self.command_buffer,&self.pipes.tr.down,a.tensor(&n("ffn_down.weight"))?,None,tokens,LOCAL_FFN,LOCAL_HIDDEN,LOCAL_FFN,LOCAL_HIDDEN,0,0)?;
+            record_linear(gpu,self.command_buffer,&self.pipes.tr.down,a.tensor(&n("ffn_down.weight"))?,None,total_tokens,LOCAL_FFN,LOCAL_HIDDEN,LOCAL_FFN,LOCAL_HIDDEN,0,0)?;
             gpu.compute_buffer_barrier(self.command_buffer,&[&self.branch]);
             let next_norm=if layer+1<layers {a.tensor(&format!("{prefix}.blk.{}.attn_norm.weight",layer+1))?} else {a.tensor(&format!("{prefix}.norm.weight"))?};
-            record_residual_rms(gpu,self.command_buffer,&self.pipes.tr.residual_rms,next_norm,tokens,base.rms_epsilon,1.0)?;
+            record_residual_rms(gpu,self.command_buffer,&self.pipes.tr.residual_rms,next_norm,total_tokens,base.rms_epsilon,1.0)?;
             gpu.compute_buffer_barrier(self.command_buffer,&[&self.norm]);
         }
         Ok(())
@@ -550,10 +591,10 @@ fn cfm_time_span(n:u32,sway:f32)->Result<Vec<f32>> {
 
 fn record_qkv(gpu:&VulkanContext,cmd:vk::CommandBuffer,p:&ComputePipeline,q:&TensorInfo,k:&TensorInfo,v:&TensorInfo,tokens:u32)->Result<()> {
     if q.dims!=[LOCAL_HIDDEN as u64,Q_DIM as u64]||k.dims!=[LOCAL_HIDDEN as u64,KV_DIM as u64]||v.dims!=[LOCAL_HIDDEN as u64,KV_DIM as u64]{bail!("local QKV shape mismatch")};
-    if q.ggml_type!=GgmlType::F16||k.ggml_type!=GgmlType::F16||v.ggml_type!=GgmlType::F16{bail!("local QKV weights must be F16")};
+    if !matches!(q.ggml_type,GgmlType::F16|GgmlType::Q8_0)||!matches!(k.ggml_type,GgmlType::F16|GgmlType::Q8_0)||!matches!(v.ggml_type,GgmlType::F16|GgmlType::Q8_0){bail!("local QKV weights must be F16 or Q8_0")};
     let span=gpu.gpu_profile_begin(cmd,"local.seq_qkv");
-    p.bind(cmd);p.push(cmd,&SeqQkvPush{q_weight_offset:tensor_offset(q)?,k_weight_offset:tensor_offset(k)?,v_weight_offset:tensor_offset(v)?,q_rows:Q_DIM,kv_rows:KV_DIM,cols:LOCAL_HIDDEN,tokens,input_stride:LOCAL_HIDDEN,q_stride:Q_DIM,kv_stride:KV_DIM,input_base:0});
-    unsafe{gpu.device.cmd_dispatch(cmd,Q_DIM+2*KV_DIM,tokens,1)};
+    p.bind(cmd);p.push(cmd,&SeqQkvPush{q_weight_offset:tensor_offset(q)?,k_weight_offset:tensor_offset(k)?,v_weight_offset:tensor_offset(v)?,q_rows:Q_DIM,kv_rows:KV_DIM,cols:LOCAL_HIDDEN,tokens,input_stride:LOCAL_HIDDEN,q_stride:Q_DIM,kv_stride:KV_DIM,input_base:0,q_dtype:dtype(q.ggml_type)?,k_dtype:dtype(k.ggml_type)?,v_dtype:dtype(v.ggml_type)?});
+    unsafe{gpu.device.cmd_dispatch(cmd,Q_DIM+2*KV_DIM,div_up(tokens,SEQ_TOKEN_TILE),1)};
     gpu.gpu_profile_end(cmd,span);Ok(())
 }
 
@@ -562,16 +603,16 @@ fn record_linear(gpu:&VulkanContext,cmd:vk::CommandBuffer,p:&ComputePipeline,w:&
     let span=gpu.gpu_profile_begin(cmd,"local.seq_linear");
     p.bind(cmd);p.push(cmd,&SeqLinearPush{weight_offset:tensor_offset(w)?,bias_offset:bo,rows,cols,weight_dtype:dtype(w.ggml_type)?,bias_dtype:bd,tokens,input_stride,output_stride,input_base,output_base,has_bias:hb,alpha:1.0});
     unsafe{
-        if gpu.xtx_coopmat_enabled(){gpu.device.cmd_dispatch(cmd,div_up(rows,16),1,1)}
-        else{gpu.device.cmd_dispatch(cmd,rows,tokens,1)}
+        if gpu.xtx_coopmat_enabled() && w.ggml_type == GgmlType::F16 {gpu.device.cmd_dispatch(cmd,div_up(rows,16),1,1)}
+        else{gpu.device.cmd_dispatch(cmd,rows,div_up(tokens,SEQ_TOKEN_TILE),1)}
     };
     gpu.gpu_profile_end(cmd,span);Ok(())
 }
 fn record_rms(gpu:&VulkanContext,cmd:vk::CommandBuffer,p:&ComputePipeline,w:&TensorInfo,tokens:u32,eps:f32)->Result<()> {let span=gpu.gpu_profile_begin(cmd,"local.seq_rmsnorm");p.bind(cmd);p.push(cmd,&SeqRmsPush{weight_offset:tensor_offset(w)?,n:LOCAL_HIDDEN,tokens,input_stride:LOCAL_HIDDEN,output_stride:LOCAL_HIDDEN,input_base:0,output_base:0,eps});unsafe{gpu.device.cmd_dispatch(cmd,tokens,1,1)};gpu.gpu_profile_end(cmd,span);Ok(())}
 fn record_residual_rms(gpu:&VulkanContext,cmd:vk::CommandBuffer,p:&ComputePipeline,w:&TensorInfo,tokens:u32,eps:f32,scale:f32)->Result<()> {let span=gpu.gpu_profile_begin(cmd,"local.seq_residual_rmsnorm");p.bind(cmd);p.push(cmd,&SeqResidualRmsPush{weight_offset:tensor_offset(w)?,n:LOCAL_HIDDEN,tokens,hidden_stride:LOCAL_HIDDEN,branch_stride:LOCAL_HIDDEN,output_stride:LOCAL_HIDDEN,hidden_base:0,branch_base:0,output_base:0,eps,scale});unsafe{gpu.device.cmd_dispatch(cmd,tokens,1,1)};gpu.gpu_profile_end(cmd,span);Ok(())}
-fn record_swiglu(gpu:&VulkanContext,cmd:vk::CommandBuffer,p:&ComputePipeline,gate:&TensorInfo,up:&TensorInfo,tokens:u32,cols:u32,rows:u32,input_stride:u32,output_stride:u32,input_base:u32,output_base:u32)->Result<()> {if gate.dims!=[cols as u64,rows as u64]||up.dims!=[cols as u64,rows as u64]{bail!("local SwiGLU shape mismatch")};if gate.ggml_type!=GgmlType::F16||up.ggml_type!=GgmlType::F16{bail!("local SwiGLU weights must be F16")};let span=gpu.gpu_profile_begin(cmd,"local.seq_swiglu");p.bind(cmd);p.push(cmd,&SeqSwigluPush{gate_weight_offset:tensor_offset(gate)?,up_weight_offset:tensor_offset(up)?,rows,cols,tokens,input_stride,output_stride,input_base,output_base});unsafe{gpu.device.cmd_dispatch(cmd,rows,tokens,1)};gpu.gpu_profile_end(cmd,span);Ok(())}
+fn record_swiglu(gpu:&VulkanContext,cmd:vk::CommandBuffer,p:&ComputePipeline,gate:&TensorInfo,up:&TensorInfo,tokens:u32,cols:u32,rows:u32,input_stride:u32,output_stride:u32,input_base:u32,output_base:u32)->Result<()> {if gate.dims!=[cols as u64,rows as u64]||up.dims!=[cols as u64,rows as u64]{bail!("local SwiGLU shape mismatch")};if !matches!(gate.ggml_type,GgmlType::F16|GgmlType::Q8_0)||gate.ggml_type!=up.ggml_type{bail!("local SwiGLU weights must share F16 or Q8_0 dtype")};let span=gpu.gpu_profile_begin(cmd,"local.seq_swiglu");p.bind(cmd);p.push(cmd,&SeqSwigluPush{gate_weight_offset:tensor_offset(gate)?,up_weight_offset:tensor_offset(up)?,rows,cols,tokens,input_stride,output_stride,input_base,output_base,dtype:dtype(gate.ggml_type)?});unsafe{gpu.device.cmd_dispatch(cmd,rows,div_up(tokens,SEQ_TOKEN_TILE),1)};gpu.gpu_profile_end(cmd,span);Ok(())}
 fn tensor_offset(t:&TensorInfo)->Result<u32>{u32::try_from(t.offset).with_context(||format!("tensor {} offset exceeds u32",t.name))}
-fn dtype(t:GgmlType)->Result<u32>{match t{GgmlType::F32=>Ok(0),GgmlType::F16=>Ok(1),GgmlType::Q8_0=>Ok(8),GgmlType::Other(x)=>bail!("unsupported dtype {x}")}}
+fn dtype(t:GgmlType)->Result<u32>{match t{GgmlType::F32=>Ok(0),GgmlType::F16=>Ok(1),GgmlType::Q4_0=>Ok(2),GgmlType::Q8_0=>Ok(8),GgmlType::Other(x)=>bail!("unsupported dtype {x}")}}
 fn div_up(n:u32,d:u32)->u32{(n+d-1)/d}
 fn check_patch(v:&[f32],name:&str)->Result<()>{if v.len()!=(PATCH_SIZE*FEAT_DIM)as usize{bail!("{name} requires exactly {} floats (4x64), got {}",PATCH_SIZE*FEAT_DIM,v.len())}if let Some((i,x))=v.iter().copied().enumerate().find(|(_,x)|!x.is_finite()){bail!("{name} contains non-finite value at index {i}: {x}")}Ok(())}
 fn check_time(t:f32,dt:f32)->Result<()>{if !t.is_finite()||!dt.is_finite(){bail!("LocDiT t/dt must be finite, got t={t}, dt={dt}")}Ok(())}

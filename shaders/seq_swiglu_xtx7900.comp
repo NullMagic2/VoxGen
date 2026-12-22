@@ -1,5 +1,79 @@
 #version 460
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
-layout(local_size_x=256)in;layout(set=0,binding=0,std430)readonly buffer M{uint w[];}m;layout(set=0,binding=1,std430)readonly buffer I{float x[];}i;layout(set=0,binding=2,std430)writeonly buffer O{float y[];}o;layout(push_constant)uniform Push{uint gate_weight_offset;uint up_weight_offset;uint rows;uint cols;uint tokens;uint input_stride;uint output_stride;uint input_base;uint output_base;}pc;shared vec2 waves[8];vec2 red(vec2 v){vec2 w=vec2(subgroupAdd(v.x),subgroupAdd(v.y));if(gl_SubgroupInvocationID==0u)waves[gl_SubgroupID]=w;barrier();if(gl_SubgroupID==0u){vec2 q=gl_SubgroupInvocationID<gl_NumSubgroups?waves[gl_SubgroupInvocationID]:vec2(0.0);q=vec2(subgroupAdd(q.x),subgroupAdd(q.y));if(gl_SubgroupInvocationID==0u)waves[0]=q;}barrier();return waves[0];}
-void main(){uint lane=gl_LocalInvocationID.x,row=gl_WorkGroupID.x,tok=gl_WorkGroupID.y;if(row>=pc.rows||tok>=pc.tokens)return;uint ib=pc.input_base+tok*pc.input_stride,gr=pc.gate_weight_offset+row*pc.cols*2u,ur=pc.up_weight_offset+row*pc.cols*2u;vec2 s=vec2(0.0);for(uint c=lane*4u;c<pc.cols;c+=1024u){vec2 g01=unpackHalf2x16(m.w[(gr+c*2u)>>2u]),g23=unpackHalf2x16(m.w[(gr+c*2u+4u)>>2u]);vec2 u01=unpackHalf2x16(m.w[(ur+c*2u)>>2u]),u23=unpackHalf2x16(m.w[(ur+c*2u+4u)>>2u]);float x0=i.x[ib+c];s+=vec2(g01.x*x0,u01.x*x0);if(c+1u<pc.cols){float x1=i.x[ib+c+1u];s+=vec2(g01.y*x1,u01.y*x1);}if(c+2u<pc.cols){float x2=i.x[ib+c+2u];s+=vec2(g23.x*x2,u23.x*x2);}if(c+3u<pc.cols){float x3=i.x[ib+c+3u];s+=vec2(g23.y*x3,u23.y*x3);}}vec2 total=red(s);if(lane==0u){float g=total.x;o.y[pc.output_base+tok*pc.output_stride+row]=(g/(1.0+exp(-g)))*total.y;}}
+
+// Multi-token weight-reuse SwiGLU: loads gate & up weight blocks ONCE across up to 22 tokens.
+layout(local_size_x=256)in;
+layout(set=0,binding=0,std430)readonly buffer M{uint w[];}m;
+layout(set=0,binding=1,std430)readonly buffer I{float x[];}i;
+layout(set=0,binding=2,std430)writeonly buffer O{float y[];}o;
+layout(push_constant)uniform Push{
+    uint gate_weight_offset;uint up_weight_offset;uint rows;uint cols;
+    uint tokens;uint input_stride;uint output_stride;uint input_base;uint output_base;uint dtype;
+}pc;
+const uint TILE_T = 22u;
+shared vec2 waves[TILE_T * 8u];
+uint u8(uint a){uint v=m.w[a>>2u];return(v>>((a&3u)*8u))&255u;}
+float f16(uint a){uint v=m.w[a>>2u];return unpackHalf2x16((v>>((a&2u)*8u))&65535u).x;}
+void main(){
+    uint lane=gl_LocalInvocationID.x, row=gl_WorkGroupID.x;
+    uint t0=gl_WorkGroupID.y*TILE_T;
+    if(row>=pc.rows||t0>=pc.tokens)return;
+    uint nt=min(TILE_T,pc.tokens-t0);
+    float gs[TILE_T];
+    float us[TILE_T];
+    for(uint t=0u;t<TILE_T;t++){gs[t]=0.0;us[t]=0.0;}
+    if(pc.dtype==1u){
+        uint gr=pc.gate_weight_offset+row*pc.cols*2u, ur=pc.up_weight_offset+row*pc.cols*2u;
+        for(uint c=lane*4u;c<pc.cols;c+=1024u){
+            vec2 g01=unpackHalf2x16(m.w[(gr+c*2u)>>2u]), g23=unpackHalf2x16(m.w[(gr+c*2u+4u)>>2u]);
+            vec2 u01=unpackHalf2x16(m.w[(ur+c*2u)>>2u]), u23=unpackHalf2x16(m.w[(ur+c*2u+4u)>>2u]);
+            vec4 gw=vec4(g01,g23), uw=vec4(u01,u23);
+            for(uint t=0u;t<nt;t++){
+                uint ib=pc.input_base+(t0+t)*pc.input_stride+c;
+                vec4 xv=vec4(i.x[ib],i.x[ib+1u],i.x[ib+2u],i.x[ib+3u]);
+                gs[t]+=dot(gw,xv);
+                us[t]+=dot(uw,xv);
+            }
+        }
+    }else{
+        uint blocks=pc.cols/32u;
+        for(uint c=lane*4u;c<pc.cols;c+=1024u){
+            uint blk=row*blocks+(c>>5u);
+            uint gb=pc.gate_weight_offset+blk*34u, ub=pc.up_weight_offset+blk*34u;
+            float gd=f16(gb), ud=f16(ub);
+            uint gq=gb+2u+(c&31u), uq=ub+2u+(c&31u);
+            uint gr0=u8(gq),gr1=u8(gq+1u),gr2=u8(gq+2u),gr3=u8(gq+3u);
+            uint ur0=u8(uq),ur1=u8(uq+1u),ur2=u8(uq+2u),ur3=u8(uq+3u);
+            vec4 gw=gd*vec4(
+                float(gr0<128u?int(gr0):int(gr0)-256),
+                float(gr1<128u?int(gr1):int(gr1)-256),
+                float(gr2<128u?int(gr2):int(gr2)-256),
+                float(gr3<128u?int(gr3):int(gr3)-256)
+            );
+            vec4 uw=ud*vec4(
+                float(ur0<128u?int(ur0):int(ur0)-256),
+                float(ur1<128u?int(ur1):int(ur1)-256),
+                float(ur2<128u?int(ur2):int(ur2)-256),
+                float(ur3<128u?int(ur3):int(ur3)-256)
+            );
+            for(uint t=0u;t<nt;t++){
+                uint ib=pc.input_base+(t0+t)*pc.input_stride+c;
+                vec4 xv=vec4(i.x[ib],i.x[ib+1u],i.x[ib+2u],i.x[ib+3u]);
+                gs[t]+=dot(gw,xv);
+                us[t]+=dot(uw,xv);
+            }
+        }
+    }
+    for(uint t=0u;t<nt;t++){
+        vec2 w=vec2(subgroupAdd(gs[t]),subgroupAdd(us[t]));
+        if(gl_SubgroupInvocationID==0u)waves[t*8u+gl_SubgroupID]=w;
+    }
+    barrier();
+    if(lane<nt){
+        vec2 tot=vec2(0.0);
+        for(uint g=0u;g<gl_NumSubgroups;g++)tot+=waves[lane*8u+g];
+        float g=tot.x;
+        o.y[pc.output_base+(t0+lane)*pc.output_stride+row]=(g/(1.0+exp(-g)))*tot.y;
+    }
+}

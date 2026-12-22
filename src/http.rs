@@ -879,9 +879,10 @@ fn parse_base_format(value: Option<&str>, fallback: Option<BaseFormat>) -> Resul
     match value.map(str::trim).filter(|v| !v.is_empty()) {
         None => Ok(fallback),
         Some("auto") => Ok(None),
+        Some("q4_0") | Some("q4-0") | Some("Q4_0") => Ok(Some(BaseFormat::Q4_0)),
         Some("q8_0") | Some("q8-0") | Some("Q8_0") => Ok(Some(BaseFormat::Q8_0)),
         Some("f16") | Some("F16") => Ok(Some(BaseFormat::F16)),
-        Some(other) => bail!("unsupported base_format {other:?}; use auto, q8_0, or f16"),
+        Some(other) => bail!("unsupported base_format {other:?}; use auto, q4_0, q8_0, or f16"),
     }
 }
 

@@ -259,11 +259,11 @@ fn require_f32(t: &TensorInfo) -> Result<()> {
     Ok(())
 }
 fn require_matrix_type(t: &TensorInfo) -> Result<()> {
-    if !matches!(t.ggml_type, GgmlType::F16 | GgmlType::Q8_0) {
+    if !matches!(t.ggml_type, GgmlType::F16 | GgmlType::Q4_0 | GgmlType::Q8_0) {
         bail!("matrix {} uses unsupported {}", t.name, t.ggml_type.name());
     }
-    if t.ggml_type == GgmlType::Q8_0 && t.dims[0] % 32 != 0 {
-        bail!("Q8_0 matrix {} has row width {}, not divisible by 32", t.name, t.dims[0]);
+    if matches!(t.ggml_type, GgmlType::Q4_0 | GgmlType::Q8_0) && t.dims[0] % 32 != 0 {
+        bail!("{} matrix {} has row width {}, not divisible by 32", t.ggml_type.name(), t.name, t.dims[0]);
     }
     Ok(())
 }
@@ -426,11 +426,81 @@ pub struct BaseLmGpuStep {
     pub elapsed_ms: f64,
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+pub struct BaseLmLoadOptions {
+    /// Omit `output.weight` (LM head, ~152 MiB) from GPU upload in TTS-only mode.
+    pub skip_lm_head: bool,
+    /// Keep `token_embd.weight` (~152 MiB) memory-mapped on CPU instead of uploading to VRAM.
+    pub cpu_token_embed: bool,
+}
+
+struct CpuTokenEmbed {
+    mmap: Mmap,
+    data_offset: usize,
+    ggml_type: GgmlType,
+    cols: usize,
+    vocab_size: usize,
+}
+
+impl CpuTokenEmbed {
+    fn lookup_row(&self, token_id: u32, alpha: f32) -> Result<Vec<f32>> {
+        let row = token_id as usize;
+        if row >= self.vocab_size {
+            bail!("token id {token_id} is outside vocabulary 0..{}", self.vocab_size);
+        }
+        let cols = self.cols;
+        let mut out = vec![0f32; cols];
+        let base = &self.mmap[self.data_offset..];
+        match self.ggml_type {
+            GgmlType::F16 => {
+                let row_off = row * cols * 2;
+                for c in 0..cols {
+                    let i = row_off + c * 2;
+                    let bits = u16::from_le_bytes([base[i], base[i + 1]]);
+                    out[c] = f16_bits_to_f32(bits) * alpha;
+                }
+            }
+            GgmlType::Q8_0 => {
+                let blocks_per_row = cols / 32;
+                let row_off = row * blocks_per_row * 34;
+                for b in 0..blocks_per_row {
+                    let bo = row_off + b * 34;
+                    let d = f16_bits_to_f32(u16::from_le_bytes([base[bo], base[bo + 1]])) * alpha;
+                    let dst = b * 32;
+                    for j in 0..32 {
+                        let q = base[bo + 2 + j] as i8;
+                        out[dst + j] = d * (q as f32);
+                    }
+                }
+            }
+            GgmlType::Q4_0 => {
+                let blocks_per_row = cols / 32;
+                let row_off = row * blocks_per_row * 18;
+                for b in 0..blocks_per_row {
+                    let bo = row_off + b * 18;
+                    let d = f16_bits_to_f32(u16::from_le_bytes([base[bo], base[bo + 1]])) * alpha;
+                    let dst = b * 32;
+                    for j in 0..16 {
+                        let byte = base[bo + 2 + j];
+                        let lo = ((byte & 0x0f) as i32) - 8;
+                        let hi = ((byte >> 4) as i32) - 8;
+                        out[dst + j] = d * (lo as f32);
+                        out[dst + j + 16] = d * (hi as f32);
+                    }
+                }
+            }
+            other => bail!("unsupported CPU token embedding dtype {}", other.name()),
+        }
+        Ok(out)
+    }
+}
+
 pub struct BaseLmEngine {
     pub config: BaseLmConfig,
     pub format: BaseFormat,
     model_data: GpuBuffer,
     hidden: GpuBuffer,
+    prefill_embeds: GpuBuffer,
     norm: GpuBuffer,
     q: GpuBuffer,
     k: GpuBuffer,
@@ -445,7 +515,11 @@ pub struct BaseLmEngine {
     pipelines: Pipelines,
     command_buffer: vk::CommandBuffer,
     position: u32,
+    lm_head_loaded: bool,
+    cpu_token_embed: Option<CpuTokenEmbed>,
 }
+
+const PREFILL_EMBED_SLOTS: usize = 32;
 
 impl BaseLmEngine {
     pub fn new(
@@ -454,27 +528,86 @@ impl BaseLmEngine {
         format: BaseFormat,
         max_context: u32,
     ) -> Result<Self> {
+        let (engine, _) = Self::new_with_options(gpu, summary, format, max_context, BaseLmLoadOptions::default())?;
+        Ok(engine)
+    }
+
+    pub fn new_with_options(
+        gpu: &VulkanContext,
+        summary: &GgufSummary,
+        format: BaseFormat,
+        max_context: u32,
+        options: BaseLmLoadOptions,
+    ) -> Result<(Self, GgufSummary)> {
         let config = BaseLmConfig::from_gguf(summary, max_context)?;
         validate_format_consistency(summary, format)?;
-
-        let data_bytes = summary.data_bytes()?;
-        if data_bytes > gpu.info.max_storage_buffer_range {
-            bail!(
-                "BaseLM GGUF data region is {:.2} GiB, larger than the selected Vulkan device maxStorageBufferRange {:.2} GiB. VoxGen refuses to segment/fallback silently.",
-                data_bytes as f64 / 1073741824.0,
-                gpu.info.max_storage_buffer_range as f64 / 1073741824.0
-            );
-        }
-        if data_bytes > u32::MAX as u64 {
-            bail!("BaseLM data region exceeds 4 GiB; iteration-2 shaders use 32-bit byte offsets");
-        }
 
         let file = File::open(&summary.path)
             .with_context(|| format!("open BaseLM {}", summary.path.display()))?;
         let mmap = unsafe { Mmap::map(&file) }
             .with_context(|| format!("mmap BaseLM {}", summary.path.display()))?;
-        let start = usize::try_from(summary.data_offset).context("GGUF data offset exceeds usize")?;
-        let model_data = gpu.upload_device_local(&mmap[start..])?;
+
+        let skip_lm_head = options.skip_lm_head;
+        let cpu_embed_enabled = options.cpu_token_embed;
+        let (packed_summary, model_data) = if skip_lm_head || cpu_embed_enabled {
+            let (packed, ranges, total_bytes) = summary.pack_gpu_layout(|t| {
+                if skip_lm_head && t.name == "output.weight" {
+                    return false;
+                }
+                if cpu_embed_enabled && t.name == "token_embd.weight" {
+                    return false;
+                }
+                true
+            })?;
+            if total_bytes > gpu.info.max_storage_buffer_range {
+                bail!(
+                    "BaseLM packed GPU buffer is {:.2} GiB, larger than maxStorageBufferRange {:.2} GiB.",
+                    total_bytes as f64 / 1073741824.0,
+                    gpu.info.max_storage_buffer_range as f64 / 1073741824.0
+                );
+            }
+            if total_bytes > u32::MAX as u64 {
+                bail!("BaseLM packed GPU buffer exceeds 4 GiB; shaders use 32-bit byte offsets");
+            }
+            let slices: Vec<(&[u8], u64)> = ranges
+                .iter()
+                .map(|&(start, len, dst)| (&mmap[start..start + len], dst))
+                .collect();
+            let buf = gpu.upload_device_local_slices(total_bytes, &slices)?;
+            (packed, buf)
+        } else {
+            let data_bytes = summary.data_bytes()?;
+            if data_bytes > gpu.info.max_storage_buffer_range {
+                bail!(
+                    "BaseLM GGUF data region is {:.2} GiB, larger than the selected Vulkan device maxStorageBufferRange {:.2} GiB. VoxGen refuses to segment/fallback silently.",
+                    data_bytes as f64 / 1073741824.0,
+                    gpu.info.max_storage_buffer_range as f64 / 1073741824.0
+                );
+            }
+            if data_bytes > u32::MAX as u64 {
+                bail!("BaseLM data region exceeds 4 GiB; iteration-2 shaders use 32-bit byte offsets");
+            }
+            let start = usize::try_from(summary.data_offset).context("GGUF data offset exceeds usize")?;
+            let buf = gpu.upload_device_local(&mmap[start..])?;
+            (summary.clone(), buf)
+        };
+
+        let cpu_token_embed = if cpu_embed_enabled {
+            let tok_t = summary.tensor("token_embd.weight")?;
+            let file_off = usize::try_from(
+                summary.data_offset.checked_add(tok_t.offset).context("token_embd offset overflow")?,
+            )
+            .context("token_embd offset exceeds usize")?;
+            Some(CpuTokenEmbed {
+                mmap,
+                data_offset: file_off,
+                ggml_type: tok_t.ggml_type,
+                cols: config.embedding_length as usize,
+                vocab_size: config.vocab_size as usize,
+            })
+        } else {
+            None
+        };
 
         let storage = vk::BufferUsageFlags::STORAGE_BUFFER
             | vk::BufferUsageFlags::TRANSFER_SRC
@@ -482,6 +615,11 @@ impl BaseLmEngine {
         let local = vk::MemoryPropertyFlags::DEVICE_LOCAL;
         let f32_bytes = |n: u32| n as u64 * 4;
         let hidden = gpu.create_buffer(f32_bytes(config.embedding_length), storage, local)?;
+        let prefill_embeds = gpu.create_buffer(
+            f32_bytes(config.embedding_length) * PREFILL_EMBED_SLOTS as u64,
+            storage,
+            local,
+        )?;
         let norm = gpu.create_buffer(f32_bytes(config.embedding_length), storage, local)?;
         let q = gpu.create_buffer(f32_bytes(config.embedding_length), storage, local)?;
         let k = gpu.create_buffer(f32_bytes(config.kv_dim), storage, local)?;
@@ -489,7 +627,8 @@ impl BaseLmEngine {
         let attention = gpu.create_buffer(f32_bytes(config.embedding_length), storage, local)?;
         let gate = gpu.create_buffer(f32_bytes(config.feed_forward_length), storage, local)?;
         let branch = gpu.create_buffer(f32_bytes(config.embedding_length), storage, local)?;
-        let logits = gpu.create_buffer(f32_bytes(config.vocab_size), storage, local)?;
+        let logits_len = if skip_lm_head { 1 } else { config.vocab_size };
+        let logits = gpu.create_buffer(f32_bytes(logits_len), storage, local)?;
         let scores = gpu.create_buffer(
             config.head_count as u64 * config.active_context_length as u64 * 4,
             storage,
@@ -549,11 +688,12 @@ impl BaseLmEngine {
         attn_values.bind_buffers(&[&scores, &kv_v, &attention]);
 
         let command_buffer = gpu.allocate_primary_command_buffer()?;
-        Ok(Self {
+        let engine = Self {
             config,
             format,
             model_data,
             hidden,
+            prefill_embeds,
             norm,
             q,
             k,
@@ -582,12 +722,16 @@ impl BaseLmEngine {
             },
             command_buffer,
             position: 0,
-        })
+            lm_head_loaded: !skip_lm_head,
+            cpu_token_embed,
+        };
+        Ok((engine, packed_summary))
     }
 
     pub fn allocated_bytes(&self) -> u64 {
         self.model_data.size
             + self.hidden.size
+            + self.prefill_embeds.size
             + self.norm.size
             + self.q.size
             + self.k.size
@@ -619,6 +763,98 @@ impl BaseLmEngine {
         self.position = 0;
     }
 
+    /// Rewind position to an already-populated KV prefix length (0.0 ms in-place reuse).
+    pub fn rewind(&mut self, position: u32) -> Result<()> {
+        if position > self.config.active_context_length {
+            bail!("BaseLM rewind position {position} exceeds --max-context {}", self.config.active_context_length);
+        }
+        self.position = position;
+        Ok(())
+    }
+
+    /// Snapshot `[layer][0..prefix_len]` of both K and V caches to host RAM.
+    pub fn snapshot_kv_prefix(&self, gpu: &VulkanContext, prefix_len: u32) -> Result<(Vec<u8>, Vec<u8>)> {
+        let row_bytes = self.config.kv_dim as u64 * 2;
+        let k = gpu.read_kv_prefix(&self.kv_k, self.config.block_count, self.config.active_context_length, prefix_len, row_bytes)?;
+        let v = gpu.read_kv_prefix(&self.kv_v, self.config.block_count, self.config.active_context_length, prefix_len, row_bytes)?;
+        Ok((k, v))
+    }
+
+    /// Restore `[layer][0..prefix_len]` of both K and V caches from host RAM and set position.
+    pub fn restore_kv_prefix(&mut self, gpu: &VulkanContext, prefix_len: u32, k: &[u8], v: &[u8]) -> Result<()> {
+        let row_bytes = self.config.kv_dim as u64 * 2;
+        gpu.write_kv_prefix(&self.kv_k, self.config.block_count, self.config.active_context_length, prefix_len, row_bytes, k)?;
+        gpu.write_kv_prefix(&self.kv_v, self.config.block_count, self.config.active_context_length, prefix_len, row_bytes, v)?;
+        self.position = prefix_len;
+        Ok(())
+    }
+
+    pub(crate) fn uses_cpu_token_embed(&self) -> bool {
+        self.cpu_token_embed.is_some()
+    }
+
+    /// Look up up to `PREFILL_EMBED_SLOTS` token rows on CPU and upload them in one shot
+    /// into `self.prefill_embeds` for batched prefill.
+    pub(crate) fn stage_prefill_token_batch(&self, gpu: &VulkanContext, tokens: &[u32]) -> Result<()> {
+        let Some(embed) = self.cpu_token_embed.as_ref() else {
+            return Ok(());
+        };
+        if tokens.is_empty() || tokens.len() > PREFILL_EMBED_SLOTS {
+            bail!("prefill token batch size {} out of range 1..={PREFILL_EMBED_SLOTS}", tokens.len());
+        }
+        let alpha = effective_scale(self.config.embedding_scale);
+        let mut flat = Vec::with_capacity(tokens.len() * self.config.embedding_length as usize);
+        for &tok in tokens {
+            flat.extend_from_slice(&embed.lookup_row(tok, alpha)?);
+        }
+        gpu.upload_f32(&self.prefill_embeds, &flat)
+    }
+
+    /// Record a token step using slot `slot` previously staged via `stage_prefill_token_batch`
+    /// (when `cpu_token_embed` is enabled), or via GPU embedding lookup otherwise.
+    pub(crate) fn record_prefill_token_gpu_only_in(
+        &mut self,
+        gpu: &VulkanContext,
+        summary: &GgufSummary,
+        token_id: u32,
+        slot: usize,
+        cmd: vk::CommandBuffer,
+    ) -> Result<u32> {
+        if self.cpu_token_embed.is_none() {
+            return self.record_token_gpu_only_in(gpu, summary, token_id, cmd);
+        }
+        if slot >= PREFILL_EMBED_SLOTS {
+            bail!("prefill embed slot {slot} exceeds {PREFILL_EMBED_SLOTS}");
+        }
+        self.ensure_context()?;
+        let position = self.position;
+        let old_cmd = self.command_buffer;
+        self.command_buffer = cmd;
+        let row_bytes = self.config.embedding_length as u64 * 4;
+        let recorded = (|| -> Result<()> {
+            gpu.compute_to_transfer_barrier(cmd);
+            unsafe {
+                gpu.device.cmd_copy_buffer(
+                    cmd,
+                    self.prefill_embeds.buffer,
+                    self.hidden.buffer,
+                    &[vk::BufferCopy {
+                        src_offset: slot as u64 * row_bytes,
+                        dst_offset: 0,
+                        size: row_bytes,
+                    }],
+                );
+            }
+            gpu.transfer_to_compute_barrier(cmd);
+            self.record_transformer(gpu, summary, position, false)?;
+            Ok(())
+        })();
+        self.command_buffer = old_cmd;
+        recorded?;
+        self.position += 1;
+        Ok(position)
+    }
+
     pub fn decode_token(
         &mut self,
         gpu: &VulkanContext,
@@ -629,23 +865,32 @@ impl BaseLmEngine {
         if token_id >= self.config.vocab_size {
             bail!("token id {token_id} is outside vocabulary 0..{}", self.config.vocab_size);
         }
+        if top_k > 0 && !self.lm_head_loaded {
+            bail!("LM head output.weight is omitted in TTS-only mode; run without --acoustic to compute token logits");
+        }
         self.ensure_context()?;
-        gpu.begin_one_time(self.command_buffer)?;
-        let embedding = summary.tensor("token_embd.weight")?;
-        self.pipelines.embedding.bind(self.command_buffer);
-        self.pipelines.embedding.push(
-            self.command_buffer,
-            &EmbeddingPush {
-                weight_offset: tensor_offset_u32(embedding)?,
-                cols: self.config.embedding_length,
-                token_id,
-                dtype: dtype_code(embedding.ggml_type)?,
-                alpha: effective_scale(self.config.embedding_scale),
-            },
-        );
-        unsafe { gpu.device.cmd_dispatch(self.command_buffer, 1, 1, 1) };
-        gpu.compute_barrier(self.command_buffer);
-        self.record_transformer(gpu, summary, self.position, true)?;
+        if let Some(embed) = self.cpu_token_embed.as_ref() {
+            let row = embed.lookup_row(token_id, effective_scale(self.config.embedding_scale))?;
+            gpu.upload_f32(&self.hidden, &row)?;
+            gpu.begin_one_time(self.command_buffer)?;
+        } else {
+            gpu.begin_one_time(self.command_buffer)?;
+            let embedding = summary.tensor("token_embd.weight")?;
+            self.pipelines.embedding.bind(self.command_buffer);
+            self.pipelines.embedding.push(
+                self.command_buffer,
+                &EmbeddingPush {
+                    weight_offset: tensor_offset_u32(embedding)?,
+                    cols: self.config.embedding_length,
+                    token_id,
+                    dtype: dtype_code(embedding.ggml_type)?,
+                    alpha: effective_scale(self.config.embedding_scale),
+                },
+            );
+            unsafe { gpu.device.cmd_dispatch(self.command_buffer, 1, 1, 1) };
+            gpu.compute_barrier(self.command_buffer);
+        }
+        self.record_transformer(gpu, summary, self.position, top_k > 0 && self.lm_head_loaded)?;
         let position = self.position;
         let started = Instant::now();
         gpu.submit_and_wait(self.command_buffer)?;
@@ -668,10 +913,13 @@ impl BaseLmEngine {
                 self.config.embedding_length
             );
         }
+        if top_k > 0 && !self.lm_head_loaded {
+            bail!("LM head output.weight is omitted in TTS-only mode; run without --acoustic to compute token logits");
+        }
         self.ensure_context()?;
         gpu.upload_f32(&self.hidden, embedding)?;
         gpu.begin_one_time(self.command_buffer)?;
-        self.record_transformer(gpu, summary, self.position, true)?;
+        self.record_transformer(gpu, summary, self.position, top_k > 0 && self.lm_head_loaded)?;
         let position = self.position;
         let started = Instant::now();
         gpu.submit_and_wait(self.command_buffer)?;
@@ -696,21 +944,27 @@ impl BaseLmEngine {
             bail!("token id {token_id} is outside vocabulary 0..{}", self.config.vocab_size);
         }
         self.ensure_context()?;
-        gpu.begin_one_time(self.command_buffer)?;
-        let embedding = summary.tensor("token_embd.weight")?;
-        self.pipelines.embedding.bind(self.command_buffer);
-        self.pipelines.embedding.push(
-            self.command_buffer,
-            &EmbeddingPush {
-                weight_offset: tensor_offset_u32(embedding)?,
-                cols: self.config.embedding_length,
-                token_id,
-                dtype: dtype_code(embedding.ggml_type)?,
-                alpha: effective_scale(self.config.embedding_scale),
-            },
-        );
-        unsafe { gpu.device.cmd_dispatch(self.command_buffer, 1, 1, 1) };
-        gpu.compute_barrier(self.command_buffer);
+        if let Some(embed) = self.cpu_token_embed.as_ref() {
+            let row = embed.lookup_row(token_id, effective_scale(self.config.embedding_scale))?;
+            gpu.upload_f32(&self.hidden, &row)?;
+            gpu.begin_one_time(self.command_buffer)?;
+        } else {
+            gpu.begin_one_time(self.command_buffer)?;
+            let embedding = summary.tensor("token_embd.weight")?;
+            self.pipelines.embedding.bind(self.command_buffer);
+            self.pipelines.embedding.push(
+                self.command_buffer,
+                &EmbeddingPush {
+                    weight_offset: tensor_offset_u32(embedding)?,
+                    cols: self.config.embedding_length,
+                    token_id,
+                    dtype: dtype_code(embedding.ggml_type)?,
+                    alpha: effective_scale(self.config.embedding_scale),
+                },
+            );
+            unsafe { gpu.device.cmd_dispatch(self.command_buffer, 1, 1, 1) };
+            gpu.compute_barrier(self.command_buffer);
+        }
         self.record_transformer(gpu, summary, self.position, false)?;
         let position = self.position;
         let started = Instant::now();
@@ -818,6 +1072,42 @@ impl BaseLmEngine {
         let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
         self.position += 1;
         Ok(BaseLmGpuStep { position, elapsed_ms })
+    }
+
+    /// Record one GPU-resident external-embedding BaseLM step into an already-begun command buffer.
+    /// Used to fuse LocEnc -> BaseLM -> ResidualLM into a single Vulkan submission per patch.
+    pub(crate) fn record_embedding_from_gpu_only_in(
+        &mut self,
+        gpu: &VulkanContext,
+        summary: &GgufSummary,
+        source: &GpuBuffer,
+        cmd: vk::CommandBuffer,
+    ) -> Result<u32> {
+        if source.size < self.config.embedding_length as u64 * 4 {
+            bail!("GPU embedding source is too small for BaseLM 2048-float input");
+        }
+        self.ensure_context()?;
+        let position = self.position;
+        let old_cmd = self.command_buffer;
+        self.command_buffer = cmd;
+        let recorded = (|| -> Result<()> {
+            gpu.compute_to_transfer_barrier(cmd);
+            unsafe {
+                gpu.device.cmd_copy_buffer(
+                    cmd,
+                    source.buffer,
+                    self.hidden.buffer,
+                    &[vk::BufferCopy { src_offset: 0, dst_offset: 0, size: self.config.embedding_length as u64 * 4 }],
+                );
+            }
+            gpu.transfer_to_compute_barrier(cmd);
+            self.record_transformer(gpu, summary, position, false)?;
+            Ok(())
+        })();
+        self.command_buffer = old_cmd;
+        recorded?;
+        self.position += 1;
+        Ok(position)
     }
 
     pub fn prefill_tokens(
@@ -1249,9 +1539,35 @@ fn matvec_pipeline(
 fn dtype_code(t: GgmlType) -> Result<u32> {
     match t {
         GgmlType::F16 => Ok(1),
+        GgmlType::Q4_0 => Ok(2),
         GgmlType::Q8_0 => Ok(8),
         other => bail!("unsupported BaseLM matrix type {}", other.name()),
     }
+}
+
+fn f16_bits_to_f32(bits: u16) -> f32 {
+    let sign = ((bits & 0x8000) as u32) << 16;
+    let exp = ((bits >> 10) & 0x1f) as u32;
+    let mant = (bits & 0x03ff) as u32;
+    let f_bits = if exp == 0 {
+        if mant == 0 {
+            sign
+        } else {
+            let mut m = mant;
+            let mut e: i32 = -14;
+            while (m & 0x0400) == 0 {
+                m <<= 1;
+                e -= 1;
+            }
+            m &= 0x03ff;
+            sign | (((e + 127) as u32) << 23) | (m << 13)
+        }
+    } else if exp == 31 {
+        sign | 0x7f80_0000 | (mant << 13)
+    } else {
+        sign | ((exp + 112) << 23) | (mant << 13)
+    };
+    f32::from_bits(f_bits)
 }
 
 fn tensor_offset_u32(t: &TensorInfo) -> Result<u32> {
@@ -1285,6 +1601,9 @@ fn validate_format_consistency(summary: &GgufSummary, format: BaseFormat) -> Res
             }
             BaseFormat::Q8_0 if !matches!(t.ggml_type, GgmlType::Q8_0 | GgmlType::F16) => {
                 bail!("Q8_0 BaseLM has unsupported matrix {} ({})", t.name, t.ggml_type.name())
+            }
+            BaseFormat::Q4_0 if !matches!(t.ggml_type, GgmlType::Q4_0 | GgmlType::Q8_0 | GgmlType::F16) => {
+                bail!("Q4_0 BaseLM has unsupported matrix {} ({})", t.name, t.ggml_type.name())
             }
             _ => {}
         }
@@ -1326,6 +1645,17 @@ mod tests {
     fn top_k_is_descending() {
         let got = top_k_logits(&[1.0, -2.0, 5.0, 3.0], 3);
         assert_eq!(got.iter().map(|x| x.token_id).collect::<Vec<_>>(), vec![2, 3, 0]);
+    }
+
+    #[test]
+    fn f16_decode_matches_ieee754() {
+        assert_eq!(f16_bits_to_f32(0x0000), 0.0);
+        assert_eq!(f16_bits_to_f32(0x3c00), 1.0);
+        assert_eq!(f16_bits_to_f32(0xbc00), -1.0);
+        assert_eq!(f16_bits_to_f32(0x4000), 2.0);
+        assert!((f16_bits_to_f32(0x3555) - 0.33325195).abs() < 1e-6);
+        assert_eq!(GgmlType::Q4_0.storage_bytes(32).unwrap(), 18);
+        assert_eq!(GgmlType::Q4_0.storage_bytes(2048).unwrap(), 1152);
     }
 
     #[test]

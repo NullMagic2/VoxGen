@@ -2,6 +2,26 @@
 
 This file consolidates the historical validation and research notes that previously lived as many separate Markdown files in the repository root. It is intentionally a concise engineering history rather than a second README.
 
+## v0.7.69 — batched CFG LocDiT, fused patch steps, Q4_0/Q8_0 quantization, and voice KV-prefix reuse
+
+This release targets both VRAM footprint and inference latency across discrete RDNA3 GPUs (RX 7900 XTX) and integrated GPUs (Radeon 780M) with zero loss in voice clarity.
+
+### Performance & Vulkan Compute
+- **Multi-token weight reuse (`TILE_T = 22`) + batched positive/negative CFG in `LocDiT`**: Both CFG branches (`2 × 11 = 22` tokens) now execute in a single `LocDiT` transformer pass using block-diagonal attention (`seq_rope`, `dense_attn_scores`, `dense_softmax`, `dense_attn_values`) and 22-token weight-reusing projections (`seq_qkv`, `seq_linear_bias`, `seq_swiglu`), reading each weight block once per Euler step instead of 22×. On RX 7900 XTX (`xtx7900`, `Q4_0` BaseLM + `Q8_0` Acoustic), `local.seq_swiglu` dropped from `0.211 ms` (2 passes) to `0.0588 ms` (`3.6×` faster) and `local.seq_qkv` dropped from `0.084 ms` to `0.0313 ms` (`2.7×` faster).
+- **Single-submit fused audio patch step**: `LocEnc → BaseLM → ResidualLM/FSQ` now record into one Vulkan command buffer (`record_encode_patch_in`, `record_embedding_from_gpu_only_in`, `record_step_from_gpu_base_and_embedding_in`), cutting audio-patch submissions from 3 to 1 during both reference prefill and autoregressive generation.
+- **Subgroup-vectorized kernels on all capable RDNA3 / Vulkan GPUs**: `select_spirv()` now enables subgroup-vectorized kernels whenever `subgroup_arithmetic && subgroup_size >= 32`, unlocking them on integrated GPUs such as Radeon 780M alongside RX 7900 XTX.
+- **Batched text prefill & 2-step CFM submission in `Normal` mode**: `Normal` mode now batches 8 text prefill tokens per submission (32 in `xtx7900`) and 2 CFM Euler steps per submission to reduce CPU/driver sync overhead while staying well below the `amdgpu` ring watchdog.
+- **Reference voice KV-cache prefix reuse**: Repeated requests using the same reference voice rewind `BaseLM` + `ResidualLM` in-place (`0 ms` overhead); switching across up to 4 reference voices restores saved KV snapshots from host RAM (`< 1 ms`). `/v1/audio/conditioning/warm` pre-populates both disk latents and KV prefix snapshots.
+
+### Memory Reduction (`3,867 MiB → 1,687 MiB`, `-56.4%`)
+- **Lossless structural cuts**: TTS-only mode skips uploading the unused `output.weight` LM head (`-152 MiB`) and keeps `token_embd.weight` mmap'd in CPU RAM (`-152 MiB`) with batched upload for prefill; `--skip-vae-encoder` omits the `92 MiB` AudioVAE encoder when cached disk latents (`~/.cache/voxgen/latents/*.voxlatents`) are present; AudioVAE scratch allocations round to 2 MiB instead of next power of two and trim oversized scratch.
+- **`Q4_0` BaseLM & `Q8_0` Acoustic support**: Added `Q4_0` BaseLM (`--base-format q4_0`, `~1.0 GiB` on disk) and `Q8_0` Acoustic (`~1.0 GiB` on disk, quantizing `residual_lm.blk`, `locenc.blk`, and `locdit.blk` while keeping `audio_vae` and small projections in F16), plus `tools/quantize_voxcpm2.py` to generate them from upstream GGUFs.
+
+### Measured End-to-End Validation
+- On `"Καλησπέρα, τι κάνεις σήμερα;"` (7 s reference clip, `steps=6`, `seed=42`, `--max-context 1024 --skip-vae-encoder`, `Q4_0` BaseLM + `Q8_0` Acoustic):
+  - **Radeon 780M iGPU (`normal`)**: warm synthesis improved from `20.64 s` (`v0.7.68`, `3,867 MiB`) to **`3.138 s`** (`2.45×` RTF, **`6.58×` faster**, `1,686.6 MiB` VRAM).
+  - **Clarity & parity**: `0.9999` waveform correlation between RX 7900 XTX and Radeon 780M outputs, `KV_exact = True` across repeated calls, and clean ASR round-trip transcription (`"Καλησπέρα. Τι κάνεις σήμερα;"`).
+
 ## v0.7.68 — bound Vulkan GPU submissions, surface device loss, and Linux packaging fixes
 
 Long non-streaming generations (observed at 400 forced acoustic steps on NAVI21/RADV) and long reference WAV conditioning clips (observed at 37 s and 74 s on Radeon 780M/RADV Phoenix) wedged the `amdgpu` gfx ring: single queue submissions packed too many dispatches or multi-billion-op `vae_conv1d` / `vae_convtranspose1d` kernels behind one fence, tripping hang detection (`ring gfx_0.0.0 timeout`, `VK_ERROR_DEVICE_LOST`, engine permanently dead while `/health` stayed green).

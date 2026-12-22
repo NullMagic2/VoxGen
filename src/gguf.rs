@@ -9,13 +9,14 @@ const DEFAULT_ALIGNMENT: u64 = 32;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum BaseFormat {
+    Q4_0,
     Q8_0,
     F16,
 }
 
 impl BaseFormat {
     pub fn as_str(self) -> &'static str {
-        match self { Self::Q8_0 => "q8_0", Self::F16 => "f16" }
+        match self { Self::Q4_0 => "q4_0", Self::Q8_0 => "q8_0", Self::F16 => "f16" }
     }
 }
 
@@ -23,21 +24,27 @@ impl BaseFormat {
 pub enum GgmlType {
     F32,
     F16,
+    Q4_0,
     Q8_0,
     Other(u32),
 }
 
 impl GgmlType {
     pub fn from_raw(v: u32) -> Self {
-        match v { 0 => Self::F32, 1 => Self::F16, 8 => Self::Q8_0, other => Self::Other(other) }
+        match v { 0 => Self::F32, 1 => Self::F16, 2 => Self::Q4_0, 8 => Self::Q8_0, other => Self::Other(other) }
     }
     pub fn name(self) -> String {
-        match self { Self::F32 => "F32".into(), Self::F16 => "F16".into(), Self::Q8_0 => "Q8_0".into(), Self::Other(v) => format!("GGML_TYPE_{v}") }
+        match self { Self::F32 => "F32".into(), Self::F16 => "F16".into(), Self::Q4_0 => "Q4_0".into(), Self::Q8_0 => "Q8_0".into(), Self::Other(v) => format!("GGML_TYPE_{v}") }
     }
     pub fn storage_bytes(self, elements: u64) -> Result<u64> {
         match self {
             Self::F32 => elements.checked_mul(4).context("F32 tensor size overflow"),
             Self::F16 => elements.checked_mul(2).context("F16 tensor size overflow"),
+            // ggml Q4_0: blocks of 32 values = fp16 scale (2 B) + 16 packed nibble bytes.
+            Self::Q4_0 => {
+                if elements % 32 != 0 { bail!("Q4_0 tensor has {elements} elements, not divisible by 32"); }
+                (elements / 32).checked_mul(18).context("Q4_0 tensor size overflow")
+            }
             // ggml Q8_0: blocks of 32 values = fp16 scale (2 B) + 32 int8 quants.
             Self::Q8_0 => {
                 if elements % 32 != 0 { bail!("Q8_0 tensor has {elements} elements, not divisible by 32"); }
@@ -114,27 +121,63 @@ impl GgufSummary {
             .context("GGUF data offset exceeds file length")
     }
 
+    /// Build a compact 32-byte-aligned GPU buffer layout containing only the tensors where
+    /// `keep(tensor)` returns true. Returns `(packed_summary, (file_offset, byte_len, gpu_offset) list, total_gpu_bytes)`.
+    pub fn pack_gpu_layout<F>(&self, keep: F) -> Result<(GgufSummary, Vec<(usize, usize, u64)>, u64)>
+    where
+        F: Fn(&TensorInfo) -> bool,
+    {
+        let mut packed = self.clone();
+        let mut kept = Vec::with_capacity(self.tensors.len());
+        let mut ranges = Vec::with_capacity(self.tensors.len());
+        let mut cursor = 0u64;
+        for t in &self.tensors {
+            if !keep(t) {
+                continue;
+            }
+            let aligned = (cursor + 31) & !31;
+            let file_start = self
+                .data_offset
+                .checked_add(t.offset)
+                .context("GGUF tensor file offset overflow")?;
+            let file_start_usize = usize::try_from(file_start).context("GGUF file offset exceeds usize")?;
+            let byte_len_usize = usize::try_from(t.bytes).context("GGUF tensor size exceeds usize")?;
+            ranges.push((file_start_usize, byte_len_usize, aligned));
+            let mut nt = t.clone();
+            nt.offset = aligned;
+            kept.push(nt);
+            cursor = aligned.checked_add(t.bytes).context("packed GPU buffer size overflow")?;
+        }
+        let total = (cursor + 31) & !31;
+        packed.tensors = kept;
+        packed.tensor_bytes = total;
+        Ok((packed, ranges, total))
+    }
+
     pub fn primary_base_format(&self) -> Result<BaseFormat> {
-        // Look only at sizeable multi-dimensional tensors. Norm/scalar tensors are often F32
-        // even in quantized GGUFs and must not make a Q8 model look "mixed".
+        // Look only at sizeable multi-dimensional transformer/matrix tensors. Norm/scalar tensors
+        // are often F32 even in quantized GGUFs and must not make a quantized model look "mixed".
+        let mut q4_bytes = 0u64;
         let mut q8_bytes = 0u64;
         let mut f16_bytes = 0u64;
         for t in &self.tensors {
             if t.dims.len() < 2 || t.elements < 4096 { continue; }
             match t.ggml_type {
+                GgmlType::Q4_0 => q4_bytes = q4_bytes.saturating_add(t.bytes),
                 GgmlType::Q8_0 => q8_bytes = q8_bytes.saturating_add(t.bytes),
                 GgmlType::F16 => f16_bytes = f16_bytes.saturating_add(t.bytes),
                 _ => {}
             }
         }
+        if q4_bytes > 0 && q4_bytes >= q8_bytes && q4_bytes >= f16_bytes { return Ok(BaseFormat::Q4_0); }
         if q8_bytes > 0 && q8_bytes >= f16_bytes { return Ok(BaseFormat::Q8_0); }
         if f16_bytes > 0 { return Ok(BaseFormat::F16); }
-        bail!("could not identify BaseLM as Q8_0 or F16 from the tensor table")
+        bail!("could not identify BaseLM as Q4_0, Q8_0, or F16 from the tensor table")
     }
 
     pub fn validate_baselm(&self, requested: Option<BaseFormat>) -> Result<BaseFormat> {
         for t in &self.tensors {
-            if !matches!(t.ggml_type, GgmlType::F32 | GgmlType::F16 | GgmlType::Q8_0) {
+            if !matches!(t.ggml_type, GgmlType::F32 | GgmlType::F16 | GgmlType::Q4_0 | GgmlType::Q8_0) {
                 bail!("Unsupported BaseLM tensor type {} in {}", t.ggml_type.name(), t.name);
             }
         }
@@ -149,12 +192,12 @@ impl GgufSummary {
 
     pub fn validate_acoustic_f16(&self) -> Result<()> {
         for t in &self.tensors {
-            if !matches!(t.ggml_type, GgmlType::F32 | GgmlType::F16) {
-                bail!("Unsupported acoustic tensor type {} in {}. VoxGen currently requires the F16 acoustic GGUF.", t.ggml_type.name(), t.name);
+            if !matches!(t.ggml_type, GgmlType::F32 | GgmlType::F16 | GgmlType::Q8_0) {
+                bail!("Unsupported acoustic tensor type {} in {}. VoxGen supports F16 and Q8_0 acoustic GGUFs.", t.ggml_type.name(), t.name);
             }
         }
-        if !self.tensors.iter().any(|t| t.ggml_type == GgmlType::F16 && t.elements >= 4096) {
-            bail!("acoustic GGUF does not contain expected F16 weight tensors");
+        if !self.tensors.iter().any(|t| matches!(t.ggml_type, GgmlType::F16 | GgmlType::Q8_0) && t.elements >= 4096) {
+            bail!("acoustic GGUF does not contain expected F16/Q8_0 weight tensors");
         }
         Ok(())
     }

@@ -2,14 +2,76 @@
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
 
+// Multi-token weight-reuse Q/K/V projection: loads each weight row ONCE across up to 22 tokens.
 layout(local_size_x=256) in;
 layout(set=0,binding=0,std430) readonly buffer Model { uint w[]; } model;
 layout(set=0,binding=1,std430) readonly buffer Input { float x[]; } input_buf;
 layout(set=0,binding=2,std430) writeonly buffer Q { float y[]; } q_buf;
 layout(set=0,binding=3,std430) writeonly buffer K { float y[]; } k_buf;
 layout(set=0,binding=4,std430) writeonly buffer V { float y[]; } v_buf;
-layout(push_constant) uniform Push {uint q_weight_offset;uint k_weight_offset;uint v_weight_offset;uint q_rows;uint kv_rows;uint cols;uint tokens;uint input_stride;uint q_stride;uint kv_stride;uint input_base;} pc;
-shared float waves[8];
+layout(push_constant) uniform Push {
+    uint q_weight_offset;uint k_weight_offset;uint v_weight_offset;
+    uint q_rows;uint kv_rows;uint cols;uint tokens;
+    uint input_stride;uint q_stride;uint kv_stride;uint input_base;
+    uint q_dtype;uint k_dtype;uint v_dtype;
+} pc;
+const uint TILE_T = 22u;
+shared float waves[TILE_T * 8u];
+uint u8(uint o){uint v=model.w[o>>2u];return(v>>((o&3u)*8u))&255u;}
 float f16_at(uint o){uint v=model.w[o>>2u];return unpackHalf2x16((v>>((o&2u)*8u))&65535u).x;}
-float red(float v){float w=subgroupAdd(v);if(gl_SubgroupInvocationID==0u)waves[gl_SubgroupID]=w;barrier();if(gl_SubgroupID==0u){float q=gl_SubgroupInvocationID<gl_NumSubgroups?waves[gl_SubgroupInvocationID]:0.0;q=subgroupAdd(q);if(gl_SubgroupInvocationID==0u)waves[0]=q;}barrier();return waves[0];}
-void main(){uint lane=gl_LocalInvocationID.x,combined=gl_WorkGroupID.x,tok=gl_WorkGroupID.y;uint total=pc.q_rows+2u*pc.kv_rows;if(combined>=total||tok>=pc.tokens)return;uint off,row,target;if(combined<pc.q_rows){off=pc.q_weight_offset;row=combined;target=0u;}else if(combined<pc.q_rows+pc.kv_rows){off=pc.k_weight_offset;row=combined-pc.q_rows;target=1u;}else{off=pc.v_weight_offset;row=combined-pc.q_rows-pc.kv_rows;target=2u;}uint ib=pc.input_base+tok*pc.input_stride,rb=off+row*pc.cols*2u;float s=0.0;for(uint c=lane*4u;c<pc.cols;c+=1024u){vec2 w01=unpackHalf2x16(model.w[(rb+c*2u)>>2u]);vec2 w23=unpackHalf2x16(model.w[(rb+c*2u+4u)>>2u]);s+=w01.x*input_buf.x[ib+c];if(c+1u<pc.cols)s+=w01.y*input_buf.x[ib+c+1u];if(c+2u<pc.cols)s+=w23.x*input_buf.x[ib+c+2u];if(c+3u<pc.cols)s+=w23.y*input_buf.x[ib+c+3u];}float total_sum=red(s);if(lane==0u){if(target==0u)q_buf.y[tok*pc.q_stride+row]=total_sum;else if(target==1u)k_buf.y[tok*pc.kv_stride+row]=total_sum;else v_buf.y[tok*pc.kv_stride+row]=total_sum;}}
+void main(){
+    uint lane=gl_LocalInvocationID.x, combined=gl_WorkGroupID.x;
+    uint t0=gl_WorkGroupID.y*TILE_T;
+    uint total=pc.q_rows+2u*pc.kv_rows;
+    if(combined>=total||t0>=pc.tokens)return;
+    uint nt=min(TILE_T,pc.tokens-t0);
+    uint off,dt,row,target;
+    if(combined<pc.q_rows){off=pc.q_weight_offset;dt=pc.q_dtype;row=combined;target=0u;}
+    else if(combined<pc.q_rows+pc.kv_rows){off=pc.k_weight_offset;dt=pc.k_dtype;row=combined-pc.q_rows;target=1u;}
+    else{off=pc.v_weight_offset;dt=pc.v_dtype;row=combined-pc.q_rows-pc.kv_rows;target=2u;}
+    float s[TILE_T];
+    for(uint t=0u;t<TILE_T;t++)s[t]=0.0;
+    if(dt==1u){
+        uint rb=off+row*pc.cols*2u;
+        for(uint c=lane*4u;c<pc.cols;c+=1024u){
+            vec2 w01=unpackHalf2x16(model.w[(rb+c*2u)>>2u]);
+            vec2 w23=unpackHalf2x16(model.w[(rb+c*2u+4u)>>2u]);
+            vec4 w=vec4(w01.x, c+1u<pc.cols?w01.y:0.0, c+2u<pc.cols?w23.x:0.0, c+3u<pc.cols?w23.y:0.0);
+            for(uint t=0u;t<nt;t++){
+                uint ib=pc.input_base+(t0+t)*pc.input_stride+c;
+                s[t]+=dot(w,vec4(input_buf.x[ib],input_buf.x[ib+1u],input_buf.x[ib+2u],input_buf.x[ib+3u]));
+            }
+        }
+    }else{
+        uint blocks=pc.cols/32u;
+        for(uint c=lane*4u;c<pc.cols;c+=1024u){
+            uint base=off+(row*blocks+(c>>5u))*34u;
+            float d=f16_at(base);
+            uint qo=base+2u+(c&31u);
+            uint r0=u8(qo),r1=u8(qo+1u),r2=u8(qo+2u),r3=u8(qo+3u);
+            vec4 w=d*vec4(
+                float(r0<128u?int(r0):int(r0)-256),
+                float(r1<128u?int(r1):int(r1)-256),
+                float(r2<128u?int(r2):int(r2)-256),
+                float(r3<128u?int(r3):int(r3)-256)
+            );
+            for(uint t=0u;t<nt;t++){
+                uint ib=pc.input_base+(t0+t)*pc.input_stride+c;
+                s[t]+=dot(w,vec4(input_buf.x[ib],input_buf.x[ib+1u],input_buf.x[ib+2u],input_buf.x[ib+3u]));
+            }
+        }
+    }
+    for(uint t=0u;t<nt;t++){
+        float w=subgroupAdd(s[t]);
+        if(gl_SubgroupInvocationID==0u)waves[t*8u+gl_SubgroupID]=w;
+    }
+    barrier();
+    if(lane<nt){
+        float total_sum=0.0;
+        for(uint g=0u;g<gl_NumSubgroups;g++)total_sum+=waves[lane*8u+g];
+        uint tok=t0+lane;
+        if(target==0u)q_buf.y[tok*pc.q_stride+row]=total_sum;
+        else if(target==1u)k_buf.y[tok*pc.kv_stride+row]=total_sum;
+        else v_buf.y[tok*pc.kv_stride+row]=total_sum;
+    }
+}
