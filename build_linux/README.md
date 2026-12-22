@@ -8,7 +8,16 @@ Requirements:
 - `glslc` from the Vulkan SDK (or set `VOXGEN_GLSLC=/path/to/glslc`)
 - Python 3 for deterministic smoke-vector regeneration
 
-Model defaults are read from `models/` in the VoxGen project root. Override them with:
+Model defaults are read from `models/` in the VoxGen project root. The GGUFs are not vendored; fetch one BaseLM plus the Acoustic file from `DennisHuang648/VoxCPM2-GGUF` on Hugging Face (community conversion of `openbmb/VoxCPM2`):
+
+```bash
+mkdir -p models
+pip install huggingface_hub  # provides `hf` (huggingface-cli is deprecated)
+hf download DennisHuang648/VoxCPM2-GGUF VoxCPM2-BaseLM-Q8_0.gguf --local-dir ./models
+hf download DennisHuang648/VoxCPM2-GGUF VoxCPM2-Acoustic-F16.gguf --local-dir ./models
+```
+
+Override them with:
 
 ```bash
 export VOXGEN_MODEL_DIR=/path/to/models

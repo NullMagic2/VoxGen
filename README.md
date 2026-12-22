@@ -214,6 +214,28 @@ Vulkan gives VoxGen:
 
 Together, they make it possible to build a TTS engine around the GPU rather than around the assumptions of a general ML framework.
 
+## Getting model weights
+
+VoxGen runs VoxCPM2-compatible GGUF components. You need **one BaseLM** (pick one) **plus the Acoustic file** in `models/`:
+
+| File | Precision | Size | Role |
+|---|---|---|---|
+| `VoxCPM2-BaseLM-Q8_0.gguf` | Q8_0 | ~1.6 GB | Base language model, recommended — halves the download with negligible quality loss |
+| `VoxCPM2-BaseLM-F16.gguf` | F16 | ~3.0 GB | Base language model, full precision |
+| `VoxCPM2-Acoustic-F16.gguf` | F16 | ~1.7 GB | Acoustic stack (ResidualLM + FSQ + LocEnc/LocDiT + AudioVAE) — always required |
+
+Community GGUF conversions of the upstream `openbmb/VoxCPM2` weights are available at `DennisHuang648/VoxCPM2-GGUF` on Hugging Face:
+
+```bash
+mkdir -p models
+# Recommended: Q8_0 BaseLM + Acoustic
+pip install huggingface_hub  # provides `hf` (huggingface-cli is deprecated)
+hf download DennisHuang648/VoxCPM2-GGUF VoxCPM2-BaseLM-Q8_0.gguf --local-dir ./models
+hf download DennisHuang648/VoxCPM2-GGUF VoxCPM2-Acoustic-F16.gguf --local-dir ./models
+```
+
+Then verify with `./build_linux/smoke_tts.sh`. Model paths can be overridden with `VOXGEN_MODEL_DIR`, `VOXGEN_BASE_Q8`, `VOXGEN_BASE_F16`, or `VOXGEN_ACOUSTIC` (see `build_linux/README.md`).
+
 ## Current status
 
 VoxGen is an actively developed experimental inference engine.
