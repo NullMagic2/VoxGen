@@ -200,9 +200,14 @@ pub struct AudioVaeState {
 struct ConvPush {
     weight_offset:u32,bias_offset:u32,in_channels:u32,out_channels:u32,in_length:u32,out_length:u32,
     kernel:u32,stride:u32,dilation:u32,groups:u32,left_pad:u32,weight_dtype:u32,bias_dtype:u32,has_bias:u32,
+    t_offset:u32,t_count:u32,
 }
 #[repr(C)] #[derive(Clone, Copy, Pod, Zeroable)]
-struct ConvTPush { weight_offset:u32,bias_offset:u32,in_channels:u32,out_channels:u32,in_length:u32,out_length:u32,kernel:u32,stride:u32,groups:u32,weight_dtype:u32,bias_dtype:u32,has_bias:u32 }
+struct ConvTPush {
+    weight_offset:u32,bias_offset:u32,in_channels:u32,out_channels:u32,in_length:u32,out_length:u32,
+    kernel:u32,stride:u32,groups:u32,weight_dtype:u32,bias_dtype:u32,has_bias:u32,
+    t_offset:u32,t_count:u32,
+}
 #[repr(C)] #[derive(Clone, Copy, Pod, Zeroable)]
 struct SnakePush { alpha_offset:u32,channels:u32,length:u32,dtype:u32 }
 #[repr(C)] #[derive(Clone, Copy, Pod, Zeroable)]
@@ -300,16 +305,24 @@ impl AudioVaeEngine {
         if max_elements > u32::MAX as usize { bail!("AudioVAE encoder activation exceeds the current 32-bit shader index range"); }
         self.ensure_scratch(gpu,model,max_elements)?;
         let sc=self.scratch.as_ref().unwrap();
+        let split_submits = gpu.mode != crate::vulkan::ExecutionMode::Xtx7900;
         let cmd=self.command_buffer; gpu.begin_one_time(cmd)?;
-        let upload_staging=gpu.record_upload_f32(cmd,&sc.a,samples)?;
+        let mut upload_staging=Some(gpu.record_upload_f32(cmd,&sc.a,samples)?);
         let mut cur=Buf::A; let mut len=u32::try_from(samples.len()).context("AudioVAE encoder input exceeds u32 sample count")?; let mut channels=1u32;
         // stem A -> B
         record_conv(gpu,cmd,sc,s,cur,"audio_vae.encoder.block.0",channels,128,len,len,7,1,1,1,6)?; cur=cur.other(); channels=128;
+        if split_submits {
+            flush_vae_stage(gpu, cmd)?;
+            upload_staging = None;
+        }
         for (stage,&stride) in ENCODER_RATES.iter().enumerate(){
             let block=stage+1;
             for (ri,dilation) in [1u32,3,9].into_iter().enumerate(){
                 let p=format!("audio_vae.encoder.block.{block}.block.{ri}.block");
                 record_residual(gpu,cmd,sc,s,cur,&p,channels,len,dilation,channels)?;
+                if split_submits {
+                    flush_vae_stage(gpu, cmd)?;
+                }
             }
             let alpha=s.tensor(&format!("audio_vae.encoder.block.{block}.block.3.alpha"))?;
             record_snake(gpu,cmd,sc,cur,alpha,channels,len)?; let src=cur.other();
@@ -317,6 +330,9 @@ impl AudioVaeEngine {
             record_conv(gpu,cmd,sc,s,src,&format!("audio_vae.encoder.block.{block}.block.4"),channels,channels*2,len,new_len,stride*2,stride,1,1,stride)?;
             // record_conv writes to opposite of src == cur
             channels*=2; len=new_len;
+            if split_submits {
+                flush_vae_stage(gpu, cmd)?;
+            }
         }
         // fc_mu current -> opposite
         record_conv(gpu,cmd,sc,s,cur,"audio_vae.encoder.fc_mu",channels,self.config.latent_dim,len,len,3,1,1,1,2)?; cur=cur.other();
@@ -338,12 +354,17 @@ impl AudioVaeEngine {
         if max_elements > u32::MAX as usize { bail!("AudioVAE decoder activation exceeds the current 32-bit shader index range"); }
         self.ensure_scratch(gpu,model,max_elements)?;
         let sc=self.scratch.as_ref().unwrap();
+        let split_submits = gpu.mode != crate::vulkan::ExecutionMode::Xtx7900;
         let cmd=self.command_buffer; gpu.begin_one_time(cmd)?;
-        let upload_staging=gpu.record_upload_f32(cmd,&sc.a,&cm)?;
+        let mut upload_staging=Some(gpu.record_upload_f32(cmd,&sc.a,&cm)?);
         let mut cur=Buf::A; let mut len=u32::try_from(frames).context("AudioVAE latent frame count exceeds u32")?; let mut channels=self.config.latent_dim;
         record_conv(gpu,cmd,sc,s,cur,"audio_vae.decoder.model.0",channels,channels,len,len,7,1,1,channels,6)?; cur=cur.other();
         record_conv(gpu,cmd,sc,s,cur,"audio_vae.decoder.model.1",channels,self.config.decoder_dim,len,len,1,1,1,1,0)?; cur=cur.other(); channels=self.config.decoder_dim;
         let t0=Instant::now();
+        if split_submits {
+            flush_vae_stage(gpu, cmd)?;
+            upload_staging = None;
+        }
         for (i,&stride) in DECODER_RATES.iter().enumerate(){
             let mi=i+2; let out_channels=channels/2;
             record_scale(gpu,cmd,sc,s,cur,mi,channels,len,self.config.decoder_sr_bucket)?;
@@ -353,16 +374,21 @@ impl AudioVaeEngine {
             record_convt(gpu,cmd,sc,s,src,&format!("audio_vae.decoder.model.{mi}.block.1"),channels,out_channels,len,new_len,stride*2,stride,1)?;
             // output is opposite src == cur
             channels=out_channels; len=new_len;
+            if split_submits {
+                flush_vae_stage(gpu, cmd)?;
+            }
             for (rj,dilation) in [1u32,3,9].into_iter().enumerate(){
                 let bi=rj+2; let p=format!("audio_vae.decoder.model.{mi}.block.{bi}.block");
                 record_residual(gpu,cmd,sc,s,cur,&p,channels,len,dilation,channels)?;
+                if split_submits {
+                    flush_vae_stage(gpu, cmd)?;
+                }
             }
-            // Bound each queue submission to one decoder stage. A full-sequence
-            // decode packs hundreds of dispatches over multi-million-sample
-            // buffers behind a single fence; on amdgpu that trips gfx-ring hang
-            // detection (ring timeout, logical device lost) for long generations.
-            // Same dispatches, same buffers, smaller fence windows: bit-identical.
-            flush_decode_stage(gpu,cmd)?;
+            // Bound each queue submission to at most one decoder stage on all modes
+            // (including Xtx7900 for very long non-streaming decodes, fixing PR #3).
+            if !split_submits {
+                flush_vae_stage(gpu, cmd)?;
+            }
         }
         let alpha=s.tensor("audio_vae.decoder.model.8.alpha")?;
         record_snake(gpu,cmd,sc,cur,alpha,channels,len)?; let src=cur.other();
@@ -385,22 +411,68 @@ fn conv_pipe(sc:&Scratch,src:Buf)->&ComputePipeline{match src{Buf::A=>&sc.conv_a
 fn convt_pipe(sc:&Scratch,src:Buf)->&ComputePipeline{match src{Buf::A=>&sc.convt_ab,Buf::B=>&sc.convt_ba}}
 fn snake_pipe(sc:&Scratch,src:Buf)->&ComputePipeline{match src{Buf::A=>&sc.snake_ab,Buf::B=>&sc.snake_ba}}
 
-/// Submit the in-progress decode work and open a fresh command buffer, so no
-/// single queue submission spans more than one decoder stage. The leading
-/// compute barrier is queue-scoped: it orders the prior submission's shader
-/// writes before the new submission's reads on the same queue.
-fn flush_decode_stage(g:&VulkanContext,cmd:vk::CommandBuffer)->Result<()>{g.submit_and_wait(cmd)?;g.begin_one_time(cmd)?;g.compute_barrier(cmd);Ok(())}
+/// Submit the in-progress AudioVAE work and open a fresh command buffer so no
+/// single queue submission trips amdgpu ring hang detection. The leading
+/// compute barrier orders prior shader writes before subsequent reads on the queue.
+fn flush_vae_stage(g:&VulkanContext,cmd:vk::CommandBuffer)->Result<()>{g.submit_and_wait(cmd)?;g.begin_one_time(cmd)?;g.compute_barrier(cmd);Ok(())}
+
+fn max_conv_ops_per_submit(g:&VulkanContext)->u64 {
+    if g.mode == crate::vulkan::ExecutionMode::Xtx7900 { 16_000_000_000u64 } else { 1_500_000_000u64 }
+}
+
 fn record_conv(g:&VulkanContext,cmd:vk::CommandBuffer,sc:&Scratch,s:&GgufSummary,src:Buf,base:&str,in_c:u32,out_c:u32,in_len:u32,out_len:u32,kernel:u32,stride:u32,dilation:u32,groups:u32,left_pad:u32)->Result<()> {
     let w=s.tensor(base)?; let b=s.tensor(&format!("{base}.bias"))?; let p=conv_pipe(sc,src);
-    let span=g.gpu_profile_begin(cmd,"audiovae.conv1d");
-    p.bind(cmd);p.push(cmd,&ConvPush{weight_offset:off(w)?,bias_offset:off(b)?,in_channels:in_c,out_channels:out_c,in_length:in_len,out_length:out_len,kernel,stride,dilation,groups,left_pad,weight_dtype:dtype(w)?,bias_dtype:dtype(b)?,has_bias:1});
-    let gx=groups256(out_len); if gx>g.info.max_compute_work_group_count_x{bail!("AudioVAE Conv1d dispatch x={gx} exceeds device limit {}",g.info.max_compute_work_group_count_x);} unsafe{g.device.cmd_dispatch(cmd,gx,out_c,1)};g.gpu_profile_end(cmd,span);g.compute_barrier(cmd);Ok(())
+    let w_off=off(w)?; let b_off=off(b)?; let w_dt=dtype(w)?; let b_dt=dtype(b)?;
+    let ops_per_t=(out_c as u64).saturating_mul((in_c / groups.max(1)) as u64).saturating_mul(kernel as u64);
+    let max_ops=max_conv_ops_per_submit(g);
+    let total_ops=ops_per_t.saturating_mul(out_len as u64);
+    if total_ops <= max_ops {
+        let span=g.gpu_profile_begin(cmd,"audiovae.conv1d");
+        p.bind(cmd);p.push(cmd,&ConvPush{weight_offset:w_off,bias_offset:b_off,in_channels:in_c,out_channels:out_c,in_length:in_len,out_length:out_len,kernel,stride,dilation,groups,left_pad,weight_dtype:w_dt,bias_dtype:b_dt,has_bias:1,t_offset:0,t_count:out_len});
+        let gx=groups256(out_len); if gx>g.info.max_compute_work_group_count_x{bail!("AudioVAE Conv1d dispatch x={gx} exceeds device limit {}",g.info.max_compute_work_group_count_x);} unsafe{g.device.cmd_dispatch(cmd,gx,out_c,1)};g.gpu_profile_end(cmd,span);g.compute_barrier(cmd);
+        return Ok(());
+    }
+    // Tile large 1D convolutions along output time so no single Vulkan dispatch
+    // exceeds GPU ring hang-detection windows on long WAV encodes or decodes.
+    // Every (t, oc) thread computes the exact same accumulation: bit-identical.
+    let tile_t=(max_ops / ops_per_t.max(1)).clamp(1, out_len as u64) as u32;
+    flush_vae_stage(g,cmd)?;
+    let mut t_off=0u32;
+    while t_off < out_len {
+        let t_cnt=tile_t.min(out_len - t_off);
+        let span=g.gpu_profile_begin(cmd,"audiovae.conv1d");
+        p.bind(cmd);p.push(cmd,&ConvPush{weight_offset:w_off,bias_offset:b_off,in_channels:in_c,out_channels:out_c,in_length:in_len,out_length:out_len,kernel,stride,dilation,groups,left_pad,weight_dtype:w_dt,bias_dtype:b_dt,has_bias:1,t_offset:t_off,t_count:t_cnt});
+        let gx=groups256(t_cnt); if gx>g.info.max_compute_work_group_count_x{bail!("AudioVAE Conv1d dispatch x={gx} exceeds device limit {}",g.info.max_compute_work_group_count_x);} unsafe{g.device.cmd_dispatch(cmd,gx,out_c,1)};g.gpu_profile_end(cmd,span);g.compute_barrier(cmd);
+        flush_vae_stage(g,cmd)?;
+        t_off += t_cnt;
+    }
+    Ok(())
 }
 fn record_convt(g:&VulkanContext,cmd:vk::CommandBuffer,sc:&Scratch,s:&GgufSummary,src:Buf,base:&str,in_c:u32,out_c:u32,in_len:u32,out_len:u32,kernel:u32,stride:u32,groups:u32)->Result<()> {
     let w=s.tensor(base)?;let b=s.tensor(&format!("{base}.bias"))?;let p=convt_pipe(sc,src);
-    let span=g.gpu_profile_begin(cmd,"audiovae.convtranspose1d");
-    p.bind(cmd);p.push(cmd,&ConvTPush{weight_offset:off(w)?,bias_offset:off(b)?,in_channels:in_c,out_channels:out_c,in_length:in_len,out_length:out_len,kernel,stride,groups,weight_dtype:dtype(w)?,bias_dtype:dtype(b)?,has_bias:1});
-    let gx=groups256(out_len); if gx>g.info.max_compute_work_group_count_x{bail!("AudioVAE ConvTranspose1d dispatch x={gx} exceeds device limit {}",g.info.max_compute_work_group_count_x);} unsafe{g.device.cmd_dispatch(cmd,gx,out_c,1)};g.gpu_profile_end(cmd,span);g.compute_barrier(cmd);Ok(())
+    let w_off=off(w)?; let b_off=off(b)?; let w_dt=dtype(w)?; let b_dt=dtype(b)?;
+    let taps=(kernel / stride.max(1)).max(1) as u64;
+    let ops_per_t=(out_c as u64).saturating_mul((in_c / groups.max(1)) as u64).saturating_mul(taps);
+    let max_ops=max_conv_ops_per_submit(g);
+    let total_ops=ops_per_t.saturating_mul(out_len as u64);
+    if total_ops <= max_ops {
+        let span=g.gpu_profile_begin(cmd,"audiovae.convtranspose1d");
+        p.bind(cmd);p.push(cmd,&ConvTPush{weight_offset:w_off,bias_offset:b_off,in_channels:in_c,out_channels:out_c,in_length:in_len,out_length:out_len,kernel,stride,groups,weight_dtype:w_dt,bias_dtype:b_dt,has_bias:1,t_offset:0,t_count:out_len});
+        let gx=groups256(out_len); if gx>g.info.max_compute_work_group_count_x{bail!("AudioVAE ConvTranspose1d dispatch x={gx} exceeds device limit {}",g.info.max_compute_work_group_count_x);} unsafe{g.device.cmd_dispatch(cmd,gx,out_c,1)};g.gpu_profile_end(cmd,span);g.compute_barrier(cmd);
+        return Ok(());
+    }
+    let tile_t=(max_ops / ops_per_t.max(1)).clamp(1, out_len as u64) as u32;
+    flush_vae_stage(g,cmd)?;
+    let mut t_off=0u32;
+    while t_off < out_len {
+        let t_cnt=tile_t.min(out_len - t_off);
+        let span=g.gpu_profile_begin(cmd,"audiovae.convtranspose1d");
+        p.bind(cmd);p.push(cmd,&ConvTPush{weight_offset:w_off,bias_offset:b_off,in_channels:in_c,out_channels:out_c,in_length:in_len,out_length:out_len,kernel,stride,groups,weight_dtype:w_dt,bias_dtype:b_dt,has_bias:1,t_offset:t_off,t_count:t_cnt});
+        let gx=groups256(t_cnt); if gx>g.info.max_compute_work_group_count_x{bail!("AudioVAE ConvTranspose1d dispatch x={gx} exceeds device limit {}",g.info.max_compute_work_group_count_x);} unsafe{g.device.cmd_dispatch(cmd,gx,out_c,1)};g.gpu_profile_end(cmd,span);g.compute_barrier(cmd);
+        flush_vae_stage(g,cmd)?;
+        t_off += t_cnt;
+    }
+    Ok(())
 }
 fn record_snake(g:&VulkanContext,cmd:vk::CommandBuffer,sc:&Scratch,src:Buf,alpha:&TensorInfo,c:u32,len:u32)->Result<()> {
     let p=snake_pipe(sc,src);let span=g.gpu_profile_begin(cmd,"audiovae.snake");p.bind(cmd);p.push(cmd,&SnakePush{alpha_offset:off(alpha)?,channels:c,length:len,dtype:dtype(alpha)?});let gx=groups256(len); if gx>g.info.max_compute_work_group_count_x{bail!("AudioVAE Snake dispatch x={gx} exceeds device limit {}",g.info.max_compute_work_group_count_x);} unsafe{g.device.cmd_dispatch(cmd,gx,c,1)};g.gpu_profile_end(cmd,span);g.compute_barrier(cmd);Ok(())

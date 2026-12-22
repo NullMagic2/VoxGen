@@ -21,6 +21,8 @@ layout(push_constant) uniform Push {
     uint weight_dtype;
     uint bias_dtype;
     uint has_bias;
+    uint t_offset;
+    uint t_count;
 } pc;
 
 float load_f16(uint byte_offset) {
@@ -34,9 +36,11 @@ float load_model(uint base, uint index, uint dtype) {
 }
 
 void main() {
-    uint t = gl_GlobalInvocationID.x;
+    uint local_t = gl_GlobalInvocationID.x;
     uint oc = gl_GlobalInvocationID.y;
-    if (t >= pc.out_length || oc >= pc.out_channels) return;
+    if (local_t >= pc.t_count || oc >= pc.out_channels) return;
+    uint t = pc.t_offset + local_t;
+    if (t >= pc.out_length) return;
 
     uint out_per_group = pc.out_channels / pc.groups;
     uint in_per_group = pc.in_channels / pc.groups;

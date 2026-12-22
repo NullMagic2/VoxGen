@@ -289,6 +289,7 @@ struct ServerState {
     runtime: RwLock<Option<Arc<Runtime>>>,
     inference_gate: Mutex<()>,
     loading: AtomicBool,
+    device_lost: AtomicBool,
     cancel_speech: AtomicBool,
     active_speech_request: AtomicU64,
     cancel_speech_request: AtomicU64,
@@ -300,6 +301,11 @@ struct ServerState {
     default_mode: ExecutionMode,
     default_xtx_tuning: XtxTuning,
     default_max_context: u32,
+}
+
+fn is_device_lost_error(err: &anyhow::Error) -> bool {
+    let msg = format!("{err:#}");
+    msg.contains("ERROR_DEVICE_LOST") || msg.to_ascii_lowercase().contains("device has been lost")
 }
 
 impl ServerState {
@@ -317,6 +323,7 @@ impl ServerState {
             runtime: RwLock::new(runtime),
             inference_gate: Mutex::new(()),
             loading: AtomicBool::new(false),
+            device_lost: AtomicBool::new(false),
             cancel_speech: AtomicBool::new(false),
             active_speech_request: AtomicU64::new(0),
             cancel_speech_request: AtomicU64::new(0),
@@ -917,6 +924,7 @@ fn model_json(state: &ServerState) -> Result<Value> {
 
 fn health_json(state: &ServerState) -> Result<Value> {
     let current = model_json(state)?;
+    let device_lost = state.device_lost.load(Ordering::Acquire);
     let profile_semantics = MANAGED_PROFILES
         .iter()
         .filter_map(|profile| managed_profile_semantics(profile).map(|semantics| {
@@ -924,14 +932,15 @@ fn health_json(state: &ServerState) -> Result<Value> {
         }))
         .collect::<serde_json::Map<String, Value>>();
     Ok(json!({
-        "ok": true,
+        "ok": !device_lost,
+        "device_lost": device_lost,
         "engine": "VoxGen",
         "version": env!("CARGO_PKG_VERSION"),
         "pid": std::process::id(),
         "iteration": 7,
         "model_loaded": current.get("loaded").and_then(Value::as_bool).unwrap_or(false),
         "model_loading": current.get("loading").and_then(Value::as_bool).unwrap_or(false),
-        "speech_inference_ready": current.get("speech_inference_ready").and_then(Value::as_bool).unwrap_or(false),
+        "speech_inference_ready": !device_lost && current.get("speech_inference_ready").and_then(Value::as_bool).unwrap_or(false),
         "streaming_enabled": state.streaming_enabled,
         "default_gain": state.default_gain,
         "native_playback_dsp": true,
@@ -1123,6 +1132,7 @@ fn load_model(state: &ServerState, body: &[u8]) -> Result<Value> {
                     .map_err(|_| anyhow::anyhow!("VoxGen model state lock is poisoned"))?;
                 *slot = Some(runtime);
             }
+            state.device_lost.store(false, Ordering::Release);
             state.loading.store(false, Ordering::Release);
             model_json(state)
         }
@@ -1559,7 +1569,12 @@ fn speech_sequence_stream(mut s: TcpStream, state: Arc<ServerState>, req: Speech
         s.write_all(b"0\r\n\r\n")?;
         return Ok(());
     }
-    sequence_result?;
+    if let Err(err) = sequence_result {
+        if is_device_lost_error(&err) {
+            state.device_lost.store(true, Ordering::Release);
+        }
+        return Err(err);
+    }
     writer_result?;
     eprintln!(
         "[VoxGen sequence] compiled {total_segments} semantic segment(s) into {acoustic_run} acoustic generation run(s)"
@@ -1698,7 +1713,12 @@ fn speech(mut s: TcpStream, state: Arc<ServerState>, req: SpeechRequest, streami
             s.flush()?;
             return Ok(());
         }
-        synth?;
+        if let Err(err) = synth {
+            if is_device_lost_error(&err) {
+                state.device_lost.store(true, Ordering::Release);
+            }
+            return Err(err);
+        }
         writer_result?;
         if let Some(plan) = continuity.as_ref() {
             let _ = commit_continuity(&state, plan)?;
@@ -1721,7 +1741,16 @@ fn speech(mut s: TcpStream, state: Arc<ServerState>, req: SpeechRequest, streami
             Err(_err) if state.cancel_speech.load(Ordering::Acquire) => {
                 return send_json(s, "409 Conflict", json!({"ok": false, "cancelled": true}));
             }
-            Err(err) => return Err(err),
+            Err(err) => {
+                if is_device_lost_error(&err) {
+                    state.device_lost.store(true, Ordering::Release);
+                }
+                return send_json(
+                    s,
+                    "500 Internal Server Error",
+                    json!({"ok": false, "error": format!("{err:#}")}),
+                );
+            }
         };
         let rendered_samples = StreamingPlaybackDsp::process_all(OUTPUT_SAMPLE_RATE_HZ, playback_controls, &result.samples)
             .map_err(anyhow::Error::msg)?;

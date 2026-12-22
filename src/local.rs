@@ -406,6 +406,11 @@ impl LocalEngine {
         let span=cfm_time_span(options.n_timesteps,options.sway_sampling_coef)?;
         let zero_init_steps=if options.use_cfg_zero_star { std::cmp::max(1,((span.len() as f32)*0.04).floor() as u32) } else { 0 };
         let mut estimator_calls=0u32;
+        // On non-XTX GPUs (e.g. integrated RADV Phoenix), keep each Vulkan submission
+        // short (1 CFM Euler step per submit) so Linux amdgpu's GPU hang watchdog never
+        // triggers VK_ERROR_DEVICE_LOST mid-synthesis. Xtx7900 retains single-submit.
+        let split_every = if gpu.mode == crate::vulkan::ExecutionMode::Xtx7900 { usize::MAX } else { 1usize };
+        let mut steps_in_batch = 0usize;
         for step in 1..span.len() {
             if step as u32 <= zero_init_steps { continue; }
             let t=span[step-1];let dt=t-span[step];
@@ -422,6 +427,13 @@ impl LocalEngine {
             gpu.transfer_to_compute_barrier(self.command_buffer);
             self.pipes.cfm_cfg_euler.bind(self.command_buffer);self.pipes.cfm_cfg_euler.push(self.command_buffer,&CfmEulerPush{n:PATCH_SIZE*FEAT_DIM,dt,cfg:options.cfg_value,use_zero_star:options.use_cfg_zero_star as u32});unsafe{gpu.device.cmd_dispatch(self.command_buffer,1,1,1)};gpu.compute_barrier(self.command_buffer);
             estimator_calls+=2;
+            steps_in_batch+=1;
+            if steps_in_batch >= split_every && step + 1 < span.len() {
+                gpu.submit_and_wait(self.command_buffer)?;
+                staging_uploads.clear();
+                gpu.begin_one_time(self.command_buffer)?;
+                steps_in_batch = 0;
+            }
         }
         let out=gpu.submit_and_read_f32(self.command_buffer,&self.patch_in,(PATCH_SIZE*FEAT_DIM)as usize)?;
         drop(staging_uploads);

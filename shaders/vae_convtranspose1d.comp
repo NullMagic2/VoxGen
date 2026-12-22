@@ -16,13 +16,17 @@ layout(push_constant) uniform Push {
     uint weight_dtype;
     uint bias_dtype;
     uint has_bias;
+    uint t_offset;
+    uint t_count;
 } pc;
 float load_f16(uint byte_offset) { uint word=model_words[byte_offset>>2u]; vec2 h=unpackHalf2x16(word); return ((byte_offset&2u)==0u)?h.x:h.y; }
 float load_f32(uint byte_offset) { return uintBitsToFloat(model_words[byte_offset>>2u]); }
 float load_model(uint base,uint index,uint dtype){ return dtype==1u?load_f16(base+index*2u):load_f32(base+index*4u); }
 void main(){
-    uint t=gl_GlobalInvocationID.x, oc=gl_GlobalInvocationID.y;
-    if(t>=pc.out_length||oc>=pc.out_channels) return;
+    uint local_t=gl_GlobalInvocationID.x, oc=gl_GlobalInvocationID.y;
+    if(local_t>=pc.t_count||oc>=pc.out_channels) return;
+    uint t=pc.t_offset+local_t;
+    if(t>=pc.out_length) return;
     uint out_per_group=pc.out_channels/pc.groups;
     uint in_per_group=pc.in_channels/pc.groups;
     uint group=oc/out_per_group;

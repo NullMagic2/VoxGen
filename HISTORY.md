@@ -2,14 +2,15 @@
 
 This file consolidates the historical validation and research notes that previously lived as many separate Markdown files in the repository root. It is intentionally a concise engineering history rather than a second README.
 
-## v0.7.68 — bound AudioVAE decode submissions
+## v0.7.68 — bound Vulkan GPU submissions, surface device loss, and Linux packaging fixes
 
-Long non-streaming generations (observed at 400 forced acoustic steps on NAVI21/RADV) wedged the gfx ring: the full-sequence AudioVAE decode packed hundreds of dispatches over multi-million-sample buffers behind a single queue-submission fence, tripping amdgpu hang detection (`ring gfx_0.0.0 timeout`, logical device lost, engine permanently dead while `/health` stayed green). Streaming was unaffected because its rolling 6-patch decodes stay small.
+Long non-streaming generations (observed at 400 forced acoustic steps on NAVI21/RADV) and long reference WAV conditioning clips (observed at 37 s and 74 s on Radeon 780M/RADV Phoenix) wedged the `amdgpu` gfx ring: single queue submissions packed too many dispatches or multi-billion-op `vae_conv1d` / `vae_convtranspose1d` kernels behind one fence, tripping hang detection (`ring gfx_0.0.0 timeout`, `VK_ERROR_DEVICE_LOST`, engine permanently dead while `/health` stayed green).
 
-- `decode_latents` now submits at each decoder-stage boundary and continues in a fresh command buffer behind a queue-scoped compute barrier. Same dispatches, same buffers, smaller fence windows.
-- Output is bit-identical: old vs new decode of a fixed 100-patch latent fixture produces byte-equal PCM, and repeated 400-step runs are bit-exact.
-- After the fix, the previously crashing 400-step workload completes with zero kernel ring timeouts.
-- Encoder (WAV conditioning) still decodes in one submission; reference clips are short in practice, but very long conditioning WAVs are the same hazard class.
+- `decode_latents` and `encode_samples` now split submissions at stage boundaries (`flush_vae_stage` with a queue-scoped compute barrier) and tile oversized `vae_conv1d` / `vae_convtranspose1d` dispatches along the output time axis (`t_offset`, `t_count`) so no single Vulkan submit exceeds ring watchdog limits on either discrete or integrated GPUs. Every `(t, oc)` thread performs the exact same accumulation, keeping output bit-identical; `xtx7900` short/streaming paths stay single-dispatch with zero extra submits.
+- `cfm_solve` in `Normal` mode submits 1 CFM Euler step per Vulkan submission so slower/integrated GPUs stay well under the ring watchdog while `xtx7900` retains single-submit CFM.
+- HTTP `/health` now surfaces Vulkan device loss (`"ok": false`, `"device_lost": true`, `"speech_inference_ready": false`) when synthesis fails with `VK_ERROR_DEVICE_LOST`, allowing orchestrators to detect and restart a wedged server automatically; non-streaming `/v1/audio/speech` returns HTTP `500` JSON on synthesis errors instead of dropping the connection.
+- Marked all 35 Linux `.sh` scripts executable (`100755`) in git so fresh Linux clones run `./build_voxgen.sh` and `validate_build_layout.py` out of the box (PR #1).
+- Documented VoxCPM2 GGUF weight files and `hf download` commands in `README.md` and `build_linux/README.md` (PR #2).
 
 ## v0.7.67 — latency simplification
 
